@@ -1,0 +1,21 @@
+output/
+third_party/
+release/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.tmp
+*.tmp.*
+HANDOFF*.md
+*.local.json
+CMakeUserPresets.json
+
+# Scratch sandboxes, audit logs & verification renders
+scratch/
+**/scratch/
+_AI_AUDIT_LOG/
+**/_AI_AUDIT_LOG/
+*.png
+*.jxr
+*.bmp

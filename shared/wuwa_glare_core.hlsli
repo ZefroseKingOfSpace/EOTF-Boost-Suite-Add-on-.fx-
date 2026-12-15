@@ -1,0 +1,755 @@
+// ============================================================================
+// wuwa_glare_core.hlsli — Canonical 5-Mip HDR Ocular Glare Math Core
+// Single source of truth shared between:
+//   - shader/WuWa_GlareBloom.fx  (spliced at build time, zero #include)
+//   - addon/src/wuwa_glare_cs.hlsl (DX12 cs_6_0 signed DXIL compute shaders)
+// Strict FXC SM5.0 (/WX) & DXC SM6.0 HLSL 2021 (-WX) compliance:
+//   - Zero vector ternaries, unsigned IEEE-754 bit checks, zero PII.
+// ============================================================================
+
+#define WUWA_MIP_DIM(dim, div) (((dim) + (div) - 1) / (div))
+
+static const float3 kWuWaLumaRec2020 = float3(0.2627002120, 0.6779980715, 0.0593017165);
+static const float3 kWuWaLumaRec709  = float3(0.2126390059, 0.7151686788, 0.0721923154);
+static const float  kWuWaMaxSafeBloomNits = 60000.0; // Safely below FP16 max (65504)
+static const float  kWuWaMinSafeFP16 = -16.0;
+static const float  kWuWaMaxSafeFP16 = 65504.0;
+
+float WuWa_PeakChannel(float3 c)
+{
+    return max(c.r, max(c.g, c.b));
+}
+
+bool WuWa_IsFinite1(float x)
+{
+    return (asuint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+bool WuWa_IsFinite3(float3 c)
+{
+    return WuWa_IsFinite1(c.r) && WuWa_IsFinite1(c.g) && WuWa_IsFinite1(c.b);
+}
+
+// Per-channel IEEE-754 non-finite sanitizer & FP16 range clamp:
+//   - NaN (exp == 0xFF, mantissa != 0) -> 0.0
+//   - +Inf (exp == 0xFF, mantissa == 0, sign == 0) -> maxVal
+//   - -Inf (exp == 0xFF, mantissa == 0, sign == 1) -> minVal
+float WuWa_SanitizeClamped1(float x, float minVal, float maxVal)
+{
+    uint bits = asuint(x);
+    float res = 0.0;
+    if ((bits & 0x7F800000u) == 0x7F800000u)
+    {
+        if ((bits & 0x007FFFFFu) == 0u)
+            res = ((bits & 0x80000000u) != 0u) ? minVal : maxVal;
+    }
+    else
+    {
+        res = clamp(asfloat(bits), minVal, maxVal);
+    }
+    return res;
+}
+
+float WuWa_SanitizeAlpha1(float a)
+{
+    uint bits = asuint(a);
+    float res = 1.0;
+    if ((bits & 0x7F800000u) == 0x7F800000u)
+    {
+        if ((bits & 0x007FFFFFu) == 0u)
+            res = ((bits & 0x80000000u) != 0u) ? 0.0 : 1.0;
+    }
+    else
+    {
+        res = clamp(asfloat(bits), kWuWaMinSafeFP16, kWuWaMaxSafeFP16);
+    }
+    return res;
+}
+
+float3 WuWa_SanitizeColor(float3 c)
+{
+    return float3(
+        WuWa_SanitizeClamped1(c.r, -kWuWaMaxSafeFP16, kWuWaMaxSafeFP16),
+        WuWa_SanitizeClamped1(c.g, -kWuWaMaxSafeFP16, kWuWaMaxSafeFP16),
+        WuWa_SanitizeClamped1(c.b, -kWuWaMaxSafeFP16, kWuWaMaxSafeFP16)
+    );
+}
+
+float4 WuWa_ClampFP16Output(float4 rgba)
+{
+    return float4(
+        WuWa_SanitizeClamped1(rgba.r, kWuWaMinSafeFP16, kWuWaMaxSafeFP16),
+        WuWa_SanitizeClamped1(rgba.g, kWuWaMinSafeFP16, kWuWaMaxSafeFP16),
+        WuWa_SanitizeClamped1(rgba.b, kWuWaMinSafeFP16, kWuWaMaxSafeFP16),
+        WuWa_SanitizeAlpha1(rgba.a)
+    );
+}
+
+void WuWa_AccumulateTop2(float v, inout float max1, inout float max2)
+{
+    if (v > max1)
+    {
+        max2 = max1;
+        max1 = v;
+    }
+    else
+    {
+        max2 = max(max2, v);
+    }
+}
+
+// Color space IDs:
+// 1 = HDR10 PQ (Rec.2020)
+// 2 = Windows Linear HDR scRGB (signed BT.709, 1.0 = 80 nits)
+// 3 = SDR (sRGB BT.709)
+// 4 = RenoDX Pre-UI (signed BT.709 intermediate scaled by UINits + PreUIGamma)
+bool WuWa_IsSignedWideGamutBT709(int cs)
+{
+    return (cs == 2 || cs == 4);
+}
+
+float3 WuWa_SceneLumaWeights(int cs)
+{
+    float3 res = kWuWaLumaRec709;
+    if (cs == 1)
+        res = kWuWaLumaRec2020;
+    return res;
+}
+
+float3 WuWa_BloomLumaWeights(int cs)
+{
+    float3 res = kWuWaLumaRec2020;
+    if (cs == 3)
+        res = kWuWaLumaRec709;
+    return res;
+}
+
+// Exact CIE 1931 D65 ITU-R BT.709 <-> BT.2020 linear primaries matrices (row sums = 1.0000000)
+float3 WuWa_BT709ToBT2020(float3 c)
+{
+    return float3(
+        0.62740390 * c.r + 0.32928304 * c.g + 0.04331306 * c.b,
+        0.06909729 * c.r + 0.91954040 * c.g + 0.01136231 * c.b,
+        0.01639144 * c.r + 0.08801331 * c.g + 0.89559525 * c.b);
+}
+
+float3 WuWa_BT2020ToBT709(float3 c)
+{
+    return float3(
+         1.66049100 * c.r - 0.58764114 * c.g - 0.07284986 * c.b,
+        -0.12455047 * c.r + 1.13289990 * c.g - 0.00834943 * c.b,
+        -0.01815076 * c.r - 0.10057891 * c.g + 1.11872967 * c.b);
+}
+
+float WuWa_SafeSignedPow1(float v, float expVal)
+{
+    float res = 0.0;
+    float av = abs(v);
+    if (av > 1e-12)
+    {
+        float p = pow(av, expVal);
+        res = (v < 0.0) ? -p : p;
+    }
+    return res;
+}
+
+float3 WuWa_SafeSignedPow(float3 v, float expVal)
+{
+    return float3(
+        WuWa_SafeSignedPow1(v.r, expVal),
+        WuWa_SafeSignedPow1(v.g, expVal),
+        WuWa_SafeSignedPow1(v.b, expVal));
+}
+
+float WuWa_SRGBDecodeSafe1(float c)
+{
+    float ac = abs(c);
+    float lin = (ac <= 0.04045) ? (ac / 12.92) : pow((ac + 0.055) / 1.055, 2.4);
+    return (c < 0.0) ? -lin : lin;
+}
+
+float3 WuWa_SRGBDecodeSafe(float3 c)
+{
+    return float3(
+        WuWa_SRGBDecodeSafe1(c.r),
+        WuWa_SRGBDecodeSafe1(c.g),
+        WuWa_SRGBDecodeSafe1(c.b));
+}
+
+float WuWa_SRGBEncodeSafe1(float c)
+{
+    float ac = abs(c);
+    float enc = (ac <= 0.0031308) ? (ac * 12.92) : (1.055 * pow(max(ac, 1e-7), 1.0 / 2.4) - 0.055);
+    return (c < 0.0) ? -enc : enc;
+}
+
+float3 WuWa_SRGBEncodeSafe(float3 c)
+{
+    return float3(
+        WuWa_SRGBEncodeSafe1(c.r),
+        WuWa_SRGBEncodeSafe1(c.g),
+        WuWa_SRGBEncodeSafe1(c.b));
+}
+
+// ST.2084 PQ EOTF -> linear nits (0..10000)
+float3 WuWa_PQToNits(float3 pq)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 p = pow(saturate(pq), 1.0 / m2);
+    float3 num = max(p - c1, float3(0.0, 0.0, 0.0));
+    float3 den = max(c2 - c3 * p, float3(1e-6, 1e-6, 1e-6));
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+// Linear nits (0..10000) -> ST.2084 PQ
+float3 WuWa_NitsToPQ(float3 nits)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 y = pow(saturate(nits / 10000.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+float WuWa_SRGBToLinear1(float c)
+{
+    float ac = saturate(c);
+    return (ac <= 0.04045) ? (ac / 12.92) : pow((ac + 0.055) / 1.055, 2.4);
+}
+
+float3 WuWa_SRGBToLinear(float3 c)
+{
+    return float3(
+        WuWa_SRGBToLinear1(c.r),
+        WuWa_SRGBToLinear1(c.g),
+        WuWa_SRGBToLinear1(c.b));
+}
+
+float WuWa_LinearToSRGB1(float c)
+{
+    float ac = saturate(c);
+    return (ac <= 0.0031308) ? (ac * 12.92) : (1.055 * pow(max(ac, 1e-7), 1.0 / 2.4) - 0.055);
+}
+
+float3 WuWa_LinearToSRGB(float3 c)
+{
+    return float3(
+        WuWa_LinearToSRGB1(c.r),
+        WuWa_LinearToSRGB1(c.g),
+        WuWa_LinearToSRGB1(c.b));
+}
+
+float3 WuWa_DecodeToNits(float3 raw, int cs, float paperWhiteNits, float uiNits, int preUIGamma)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    if (cs == 1)
+    {
+        res = WuWa_PQToNits(raw);
+    }
+    else if (cs == 2)
+    {
+        res = raw * 80.0;
+    }
+    else if (cs == 4)
+    {
+        float safeUI = max(uiNits, 48.0);
+        if (preUIGamma == 1)
+            res = WuWa_SafeSignedPow(raw, 2.2) * safeUI;
+        else if (preUIGamma == 2)
+            res = WuWa_SafeSignedPow(raw, 2.4) * safeUI;
+        else
+            res = WuWa_SRGBDecodeSafe(raw) * safeUI;
+    }
+    else
+    {
+        res = WuWa_SRGBToLinear(raw) * max(paperWhiteNits, 80.0);
+    }
+    return res;
+}
+
+float3 WuWa_EncodeFromNits(float3 nits, int cs, float paperWhiteNits, float uiNits, int preUIGamma)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    if (cs == 1)
+    {
+        res = WuWa_NitsToPQ(nits);
+    }
+    else if (cs == 2)
+    {
+        res = nits / 80.0;
+    }
+    else if (cs == 4)
+    {
+        float3 scaled = nits / max(uiNits, 48.0);
+        if (preUIGamma == 1)
+            res = WuWa_SafeSignedPow(scaled, 1.0 / 2.2);
+        else if (preUIGamma == 2)
+            res = WuWa_SafeSignedPow(scaled, 1.0 / 2.4);
+        else
+            res = WuWa_SRGBEncodeSafe(scaled);
+    }
+    else
+    {
+        res = WuWa_LinearToSRGB(nits / max(paperWhiteNits, 80.0));
+    }
+    return res;
+}
+
+float3 WuWa_DecodeBloomSample(float3 raw, int cs, float paperWhiteNits, float uiNits, int preUIGamma, out bool valid)
+{
+    valid = false;
+    float3 res = float3(0.0, 0.0, 0.0);
+    if (WuWa_IsFinite3(raw))
+    {
+        float3 nits = WuWa_DecodeToNits(raw, cs, paperWhiteNits, uiNits, preUIGamma);
+        if (WuWa_IsFinite3(nits))
+        {
+            // Transform signed wide-gamut BT.709 (scRGB / RenoDX Pre-UI) to Rec.2020 BEFORE clamping >= 0
+            // so negative BT.709 channels representing P3/Rec.2020 wide-gamut colors bloom without clipping to BT.709.
+            if (WuWa_IsSignedWideGamutBT709(cs))
+                nits = WuWa_BT709ToBT2020(nits);
+            valid = true;
+            res = clamp(nits, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+        }
+    }
+    return res;
+}
+
+float3 WuWa_KarisQuadAverage(
+    float3 c0, bool v0,
+    float3 c1, bool v1,
+    float3 c2, bool v2,
+    float3 c3, bool v3,
+    float3 lumaW,
+    float paperWhiteNits)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    float invPW = 1.0 / max(paperWhiteNits, 80.0);
+    float m0 = max(dot(c0, lumaW), WuWa_PeakChannel(c0) * 0.5);
+    float m1 = max(dot(c1, lumaW), WuWa_PeakChannel(c1) * 0.5);
+    float m2 = max(dot(c2, lumaW), WuWa_PeakChannel(c2) * 0.5);
+    float m3 = max(dot(c3, lumaW), WuWa_PeakChannel(c3) * 0.5);
+
+    float w0 = v0 ? (1.0 / (1.0 + m0 * invPW)) : 0.0;
+    float w1 = v1 ? (1.0 / (1.0 + m1 * invPW)) : 0.0;
+    float w2 = v2 ? (1.0 / (1.0 + m2 * invPW)) : 0.0;
+    float w3 = v3 ? (1.0 / (1.0 + m3 * invPW)) : 0.0;
+    float wSum = w0 + w1 + w2 + w3;
+    if (wSum > 1e-5)
+        res = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / wSum;
+    return res;
+}
+
+// Unclamped-ceiling ST.2084 PQ helpers (0..60,000 nits) for lossless ICtCp cone-space roundtrip
+float3 WuWa_LMSToPQ(float3 lmsNits)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 y = pow(clamp(lmsNits * 0.0001, float3(0.0, 0.0, 0.0), float3(6.0, 6.0, 6.0)), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+float3 WuWa_PQToLMS(float3 lmsPQ)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 p = pow(clamp(lmsPQ, float3(0.0, 0.0, 0.0), float3(1.005, 1.005, 1.005)), 1.0 / m2);
+    float3 num = max(p - c1, float3(0.0, 0.0, 0.0));
+    float3 den = max(c2 - c3 * p, float3(1e-6, 1e-6, 1e-6));
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+// ITU-R BT.2100 Table 7: Linear Rec.2020 Nits -> ICtCp (exact rational row sums)
+float3 WuWa_Rec2020NitsToICtCp(float3 rec2020Nits)
+{
+    float3 c = clamp(rec2020Nits, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+    float3 lms = float3(
+        (1688.0 / 4096.0) * c.r + (2146.0 / 4096.0) * c.g + ( 262.0 / 4096.0) * c.b,
+        ( 683.0 / 4096.0) * c.r + (2951.0 / 4096.0) * c.g + ( 462.0 / 4096.0) * c.b,
+        (  99.0 / 4096.0) * c.r + ( 309.0 / 4096.0) * c.g + (3688.0 / 4096.0) * c.b);
+    float3 pq = WuWa_LMSToPQ(lms);
+    return float3(
+        0.5 * pq.x + 0.5 * pq.y,
+        ( 6610.0 / 4096.0) * pq.x - (13613.0 / 4096.0) * pq.y + (7003.0 / 4096.0) * pq.z,
+        (17933.0 / 4096.0) * pq.x - (17390.0 / 4096.0) * pq.y - ( 543.0 / 4096.0) * pq.z);
+}
+
+// Exact algebraic inverse of ITU-R BT.2100 Table 7: ICtCp -> Linear Rec.2020 Nits
+float3 WuWa_ICtCpToRec2020Nits(float3 ictcp)
+{
+    float iVal = max(ictcp.x, 0.0);
+    float dL = (2224128.0 / 258348058.0) * ictcp.y + (28684288.0 / 258348058.0) * ictcp.z;
+    float lPQ = iVal + dL;
+    float mPQ = 2.0 * iVal - lPQ;
+    float sPQ = iVal + (4096.0 / 7003.0) * ictcp.y - (20223.0 / 7003.0) * dL;
+
+    float3 lms = WuWa_PQToLMS(max(float3(lPQ, mPQ, sPQ), float3(0.0, 0.0, 0.0)));
+    float3 rgb = float3(
+        (10740530.0 / 3125330.0) * lms.x - (7833490.0 / 3125330.0) * lms.y + ( 218290.0 / 3125330.0) * lms.z,
+        (-2473166.0 / 3125330.0) * lms.x + (6199406.0 / 3125330.0) * lms.y - ( 600910.0 / 3125330.0) * lms.z,
+        (  -81102.0 / 3125330.0) * lms.x - ( 309138.0 / 3125330.0) * lms.y + (3515570.0 / 3125330.0) * lms.z);
+    return clamp(rgb, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+}
+
+float3 WuWa_ScaleChromaICtCp(float3 rec2020Nits, float satScale)
+{
+    float3 res = max(rec2020Nits, float3(0.0, 0.0, 0.0));
+    if (WuWa_PeakChannel(res) > 1e-5 && abs(satScale - 1.0) > 1e-4)
+    {
+        float3 ict = WuWa_Rec2020NitsToICtCp(res);
+        ict.yz *= max(satScale, 0.0);
+        res = WuWa_ICtCpToRec2020Nits(ict);
+    }
+    return res;
+}
+
+float WuWa_FireflyFloorNits(float ffStrength, float sceneThresh, float paperWhiteNits)
+{
+    return max(sceneThresh, max(paperWhiteNits, 80.0) * 0.85) * lerp(3.0, 1.35, saturate(ffStrength));
+}
+
+float3 WuWa_ApplyFireflySuppression(
+    float3 nits,
+    float max2NeighborPeak,
+    float ffStrength,
+    float sceneThresh,
+    float paperWhiteNits)
+{
+    float brCenter = WuWa_PeakChannel(nits);
+    float mult = lerp(4.0, 1.5, ffStrength);
+    // Anchor floor strictly above sceneThresh so isolated <=2x2 stars & point lights never crush below threshold
+    float floorNits = WuWa_FireflyFloorNits(ffStrength, sceneThresh, paperWhiteNits);
+    float brCap = max(max2NeighborPeak * mult, floorNits);
+
+    if (brCenter > brCap)
+    {
+        float head = max(brCap * 0.25, 1.0);
+        float excess = brCenter - brCap;
+        float brClamped = brCap + head * (excess / (head + excess));
+        nits *= (brClamped / max(brCenter, 1e-5));
+    }
+    return nits;
+}
+
+float WuWa_ApplyOuterHudThreshold(float2 uv, float baseThresh, float softKnee, float uiNits)
+{
+    float2 edgeDist = min(uv, float2(1.0, 1.0) - uv);
+    float hudZone = 1.0 - smoothstep(0.02, 0.18, edgeDist.x) * smoothstep(0.02, 0.18, edgeDist.y);
+    float uiThresh = max((uiNits * 1.15) / max(1.0 - saturate(softKnee), 0.25), baseThresh);
+    return lerp(baseThresh, uiThresh, hudZone);
+}
+
+float3 WuWa_ExtractSoftKneeBloom(
+    float3 nits,
+    float thresh,
+    float softKnee,
+    float peakNits,
+    float3 lumaW)
+{
+    float safeThresh = max(thresh, 1.0);
+    float knee = max(safeThresh * saturate(softKnee), 1e-4);
+    float br = WuWa_PeakChannel(nits);
+    float soft = clamp(br - safeThresh + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1e-5);
+    float contrib = max(soft, br - safeThresh) / max(br, 1e-5);
+
+    float3 bloom = max(nits, float3(0.0, 0.0, 0.0)) * max(contrib, 0.0);
+
+    // Wide-gamut ICtCp high-luminance chroma reinforcement: prevents >600-nit Rec.2020 VFX cores
+    // from extracting bleached pastel glow while leaving neutral/warm-white lamps untouched.
+    float bMaxCh = WuWa_PeakChannel(bloom);
+    float bMinCh = min(bloom.r, min(bloom.g, bloom.b));
+    if (bMaxCh > safeThresh * 0.5 && (bMaxCh - bMinCh) > bMaxCh * 0.12)
+    {
+        float3 ict = WuWa_Rec2020NitsToICtCp(bloom);
+        float chroma = length(ict.yz);
+        float satMask = smoothstep(0.06, 0.20, chroma) * smoothstep(0.55, 0.78, ict.x);
+        if (satMask > 0.001)
+        {
+            ict.yz *= (1.0 + 0.16 * satMask);
+            float3 reinforced = WuWa_ICtCpToRec2020Nits(ict);
+            float rePeak = WuWa_PeakChannel(reinforced);
+            if (rePeak > bMaxCh && rePeak > 1e-5)
+                reinforced *= (bMaxCh / rePeak);
+            bloom = reinforced;
+        }
+    }
+
+    float maxCap = min(max(peakNits * 4.0, 2000.0), kWuWaMaxSafeBloomNits);
+    float bPeak = max(dot(bloom, lumaW), WuWa_PeakChannel(bloom) * 0.5);
+    if (bPeak > maxCap)
+        bloom *= (maxCap / bPeak);
+
+    return clamp(bloom, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+}
+
+// 13-tap Jimenez downsample combination
+float3 WuWa_CombineJimenez13Tap(
+    float3 a, float3 b, float3 c,
+    float3 d, float3 e,
+    float3 f, float3 g, float3 h0,
+    float3 i, float3 j,
+    float3 k, float3 l, float3 m)
+{
+    float3 sum = g * 0.125;
+    sum += (a + c + k + m) * 0.03125;
+    sum += (b + f + h0 + l) * 0.0625;
+    sum += (d + e + i + j) * 0.125;
+    return max(sum, float3(0.0, 0.0, 0.0));
+}
+
+// Computes classic Jimenez/tent vs Stiles-Holladay / CIE ocular PSF 10/(theta^2 + 0.25) upsample weights.
+// Preserves Up3 total gain (h + u) so wide VFX/emissive color bleed stays brightness-invariant across ocularPSFCurve.
+void WuWa_ComputeUpsampleWeights(
+    int level,
+    uint baseWidth,
+    float glareBlend,
+    float ocularPSFCurve,
+    out float hiWeight,
+    out float upWeight)
+{
+    hiWeight = 1.0;
+    upWeight = 1.0;
+    float gm = saturate(glareBlend);
+    float h = lerp(0.90, 0.58, gm);
+    float u = lerp(0.55, 0.92, gm);
+
+    float wC0 = h;
+    float wC1 = u * h;
+    float wC2 = u * u * h;
+    float wC3 = u * u * u * h;
+    float wC4 = u * u * u * u;
+
+    int bw = max(int(baseWidth), 32);
+    float t0 = 60.0 / max((float)WUWA_MIP_DIM(bw, 2),  1.0);
+    float t1 = 60.0 / max((float)WUWA_MIP_DIM(bw, 4),  1.0);
+    float t2 = 60.0 / max((float)WUWA_MIP_DIM(bw, 8),  1.0);
+    float t3 = 60.0 / max((float)WUWA_MIP_DIM(bw, 16), 1.0);
+    float t4 = 60.0 / max((float)WUWA_MIP_DIM(bw, 32), 1.0);
+
+    float g0 = 10.0 / (t0 * t0 + 0.25);
+    float g1 = 10.0 / (t1 * t1 + 0.25);
+    float g2 = 10.0 / (t2 * t2 + 0.25);
+    float g3 = 10.0 / (t3 * t3 + 0.25);
+    float g4 = 10.0 / (t4 * t4 + 0.25);
+    float sumG = g0 + g1 + g2 + g3 + g4;
+
+    float normScale = (sumG > 1e-6) ? (2.3575 / sumG) : 0.0;
+    float psfBlend = saturate(ocularPSFCurve);
+
+    float w0 = lerp(wC0, g0 * normScale, psfBlend);
+    float w1 = lerp(wC1, g1 * normScale, psfBlend);
+    float w2 = lerp(wC2, g2 * normScale, psfBlend);
+    float w3 = lerp(wC3, g3 * normScale, psfBlend);
+    float w4 = lerp(wC4, g4 * normScale, psfBlend);
+
+    float r3 = max(w3 + w4, 1e-6);
+    float s3 = max(h + u, 1e-6);
+
+    if (level == 3)
+    {
+        hiWeight = (w3 / r3) * s3;
+        upWeight = (w4 / r3) * s3;
+    }
+    else if (level == 2)
+    {
+        hiWeight = w2;
+        upWeight = r3 / s3;
+    }
+    else if (level == 1)
+    {
+        hiWeight = w1;
+        upWeight = 1.0;
+    }
+    else
+    {
+        hiWeight = w0;
+        upWeight = 1.0;
+    }
+}
+
+float3 WuWa_CombineTent9Tap(
+    float3 s00, float3 s10, float3 s20,
+    float3 s01, float3 s11, float3 s21,
+    float3 s02, float3 s12, float3 s22,
+    float3 highSample,
+    float hiWeight,
+    float upWeight)
+{
+    float3 up = s00 + s20 + s02 + s22
+              + (s10 + s01 + s21 + s12) * 2.0
+              + s11 * 4.0;
+    up *= (1.0 / 16.0);
+    return max(highSample * hiWeight + up * upWeight, float3(0.0, 0.0, 0.0));
+}
+
+float WuWa_AvailRatio1(float avail, float add)
+{
+    return (add > 1e-5) ? (avail / add) : 1.0;
+}
+
+float4 WuWa_CompositeGlareAndShoulder(
+    float4 rawRgba,
+    float3 rawBloom,
+    float3 rawWide,
+    int cs,
+    float peakNits,
+    float paperWhiteNits,
+    float uiNits,
+    int preUIGamma,
+    float peakShoulderStart,
+    float bloomIntensity,
+    float bloomSaturation,
+    float vfxEmissiveBleed)
+{
+    float4 safeRaw = WuWa_ClampFP16Output(rawRgba);
+    if (cs == 1 || cs == 3)
+        safeRaw.rgb = saturate(safeRaw.rgb);
+    float4 finalRgba = safeRaw;
+
+    float intensity = saturate(bloomIntensity);
+    float bleedStrength = saturate(vfxEmissiveBleed);
+
+    float3 cleanBloom = float3(0.0, 0.0, 0.0);
+    if (intensity > 0.0001)
+        cleanBloom = clamp(WuWa_SanitizeColor(rawBloom), float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+
+    float3 cleanWide = float3(0.0, 0.0, 0.0);
+    if (bleedStrength > 0.001)
+        cleanWide = clamp(WuWa_SanitizeColor(rawWide), float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+
+    bool hasGlow = (WuWa_PeakChannel(cleanBloom) * intensity > 1e-5) ||
+                   (WuWa_PeakChannel(cleanWide) * bleedStrength > 1e-5);
+
+    if (hasGlow)
+    {
+        bool signedBT709 = WuWa_IsSignedWideGamutBT709(cs);
+        float3 nits = WuWa_SanitizeColor(WuWa_DecodeToNits(safeRaw.rgb, cs, paperWhiteNits, uiNits, preUIGamma));
+        float3 sceneLumaW = WuWa_SceneLumaWeights(cs);
+
+        float3 scene2020 = nits;
+        if (cs != 1)
+            scene2020 = WuWa_BT709ToBT2020(nits);
+        float3 scenePos = clamp(scene2020, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+
+        if (cs == 3)
+        {
+            cleanBloom = max(WuWa_BT709ToBT2020(cleanBloom), float3(0.0, 0.0, 0.0));
+            cleanWide  = max(WuWa_BT709ToBT2020(cleanWide),  float3(0.0, 0.0, 0.0));
+        }
+
+        float3 bloomAdd2020 = float3(0.0, 0.0, 0.0);
+        if (WuWa_PeakChannel(cleanBloom) * intensity > 1e-5)
+        {
+            float3 bSat = WuWa_ScaleChromaICtCp(cleanBloom, bloomSaturation);
+            bloomAdd2020 += bSat * (intensity * 0.85);
+        }
+
+        if (WuWa_PeakChannel(cleanWide) * bleedStrength > 1e-5)
+        {
+            float sceneLuma = max(dot(nits, sceneLumaW), 0.0);
+            float safePW = max(paperWhiteNits, 80.0);
+            float surfaceMask = 1.0 / (1.0 + (sceneLuma / safePW) * 1.5);
+            float blackGuard = smoothstep(0.35, 2.5, sceneLuma + WuWa_PeakChannel(cleanWide) * (bleedStrength * 0.20));
+            if (blackGuard > 1e-5)
+            {
+                float bleedSat = clamp(bloomSaturation * 1.15, 0.0, 2.2);
+                float3 wSat = WuWa_ScaleChromaICtCp(cleanWide, bleedSat);
+                bloomAdd2020 += wSat * (bleedStrength * 0.16 * surfaceMask * blackGuard);
+            }
+        }
+
+        if (WuWa_PeakChannel(bloomAdd2020) > 1e-5)
+        {
+            float3 effectiveAdd2020 = bloomAdd2020;
+            float sPeak = WuWa_PeakChannel(scenePos);
+            float bPeakAdd = WuWa_PeakChannel(bloomAdd2020);
+            float sMin = min(scenePos.r, min(scenePos.g, scenePos.b));
+            float bMin = min(bloomAdd2020.r, min(bloomAdd2020.g, bloomAdd2020.b));
+            bool hasChroma = ((sPeak - sMin) > sPeak * 0.12) || ((bPeakAdd - bMin) > bPeakAdd * 0.12);
+
+            // Only run ICtCp anti-bleach fusion where chromatic glow overlaps a non-black surface/highlight
+            if (sPeak > 1.5 && bPeakAdd > 0.25 && hasChroma && bloomSaturation > 0.001)
+            {
+                float3 ictScene = WuWa_Rec2020NitsToICtCp(scenePos);
+                float3 ictBloom = WuWa_Rec2020NitsToICtCp(bloomAdd2020);
+                float3 ictSum   = WuWa_Rec2020NitsToICtCp(scenePos + bloomAdd2020);
+
+                float cScene = length(ictScene.yz);
+                float cBloom = length(ictBloom.yz);
+                float cSum   = length(ictSum.yz);
+
+                float wBloom = saturate(ictBloom.x / max(ictScene.x + ictBloom.x, 1e-5));
+                float cIdeal = lerp(cScene, max(cScene, cBloom), wBloom);
+                float antiBleachMask = saturate(bloomSaturation)
+                                     * smoothstep(0.06, 0.18, max(cScene, cBloom))
+                                     * smoothstep(0.32, 0.65, ictSum.x);
+                if (cSum > 1e-5 && antiBleachMask > 0.001)
+                {
+                    float cTarget = lerp(cSum, max(cSum, cIdeal), antiBleachMask);
+                    ictSum.yz *= (cTarget / cSum);
+                    float3 cand2020 = WuWa_ICtCpToRec2020Nits(ictSum);
+                    effectiveAdd2020 = max(cand2020 - scenePos, float3(0.0, 0.0, 0.0));
+                }
+            }
+
+            // Non-destructive constant-hue Peak Safety Shoulder in display primaries
+            float shoulderFrac = clamp(peakShoulderStart, 0.50, 1.0);
+            if (shoulderFrac < 0.999)
+            {
+                float safePeak = max(peakNits, 100.0);
+                float shoulderStart = safePeak * shoulderFrac;
+                float origPeak = sPeak;
+                float finalPeak = WuWa_PeakChannel(scenePos + effectiveAdd2020);
+                if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
+                {
+                    float anchor = clamp(origPeak, shoulderStart, safePeak);
+                    float span = max(safePeak - anchor, 0.0);
+                    float over = max(finalPeak - anchor, 0.0);
+                    float targetPeak = (span > 1e-3)
+                        ? (anchor + span * (over / (span + over)))
+                        : anchor;
+
+                    float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scenePos, float3(0.0, 0.0, 0.0));
+                    float rScale = WuWa_AvailRatio1(avail.r, effectiveAdd2020.r);
+                    float gScale = WuWa_AvailRatio1(avail.g, effectiveAdd2020.g);
+                    float bScale = WuWa_AvailRatio1(avail.b, effectiveAdd2020.b);
+                    float bloomScale = saturate(min(rScale, min(gScale, bScale)));
+                    effectiveAdd2020 *= bloomScale;
+                }
+            }
+
+            if (signedBT709)
+            {
+                nits += WuWa_BT2020ToBT709(effectiveAdd2020);
+            }
+            else if (cs == 3)
+            {
+                nits = max(nits + WuWa_BT2020ToBT709(effectiveAdd2020), float3(0.0, 0.0, 0.0));
+            }
+            else
+            {
+                nits += effectiveAdd2020;
+            }
+
+            finalRgba = float4(WuWa_EncodeFromNits(nits, cs, paperWhiteNits, uiNits, preUIGamma), safeRaw.a);
+        }
+    }
+
+    finalRgba = WuWa_ClampFP16Output(finalRgba);
+    if (cs == 1 || cs == 3)
+        finalRgba.rgb = saturate(finalRgba.rgb);
+    return finalRgba;
+}
