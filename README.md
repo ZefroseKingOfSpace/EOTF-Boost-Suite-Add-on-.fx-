@@ -39,7 +39,7 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 | :--- | :--- | :--- | :--- |
 | **FO32U2P EOTF `.fx` Shader** | `shaders/EOTF_Boost_FO32U2P_F06_v3.fx` | Standard ReShade 6.x | Self-contained (`0` `#include`s) FO32U2P `F06` HDR brightness compensator countering QD-OLED ABL dimming. |
 | **Universal GlareBloom `.fx` Shader** | `shaders/GlareBloom.fx` | Any Game (HDR10 / scRGB / SDR) | Self-contained (`0` `#include`s), game-agnostic 5-mip HDR ocular glare bloom (`1/2`–`1/32`) with RT firefly suppression & Peak safety shoulder. |
-| **WuWa GlareBloom Add-on** | `output/WuWa_GlareBloom.addon64` | Wuthering Waves DX12 | Native Pre-Tonemap eye-glare (`BloomCombinePS` swap, `0` FPS cost) + optional Pre-UI Extra HDR Glow (`0` VRAM when Off) + RenoDX sync. |
+| **WuWa GlareBloom Add-on** | `output/WuWa_GlareBloom.addon64` | Wuthering Waves DX12 | Native Pre-Tonemap eye-glare (`BloomCombinePS` swap, no extra render passes) + optional Pre-UI Extra HDR Glow (`0` VRAM when Off) + RenoDX sync. |
 | **Unified WuWa Glare + EOTF Add-on** | `output/WuWa_GlareBloom_EOTF.addon64` | Wuthering Waves DX12 | Everything in `WuWa_GlareBloom.addon64` **plus** Pre-FG FO32U2P `F06` EOTF Boost (`1x` per native frame before DLSS-FG, avoiding Post-FG performance loss). |
 | **Universal Pre-FG EOTF Add-on** | `output/FO32U2P_EOTF_PreFG.addon64` | **Experimental** | Standalone Pre-FG FO32U2P `F06` EOTF Boost for DX12/DX11 without WuWa bloom (avoids Post-FG `.fx` performance loss). Strictly experimental outside WuWa + RenoDX. |
 
@@ -63,7 +63,7 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 *(All three share lock-free tracking, plain-English UI, atomic preset-first INI persistence, RenoDX-style per-section + per-slider `[R]` resets, and automatic mutual cross-locking so `.fx` shaders never double-apply.)*
 
 - **`WuWa_GlareBloom.addon64`** *(DX12 — GlareBloom Only, zero EOTF code compiled in)*
-  - **Stage 1 (Pre-Tonemap, `0` FPS Cost):** Upgrades UE4 `BloomCombinePS` (`0xA46C7647` + legacy `0x49CAEB7B` fallback) in-place with an energy-preserving Stiles–Holladay eye-glare curve (`Off / 25% / 50% / 75% / 100%`, default `100%`), scaling cleanly with RenoDX's Bloom slider.
+  - **Stage 1 (Pre-Tonemap, No Extra Render Passes):** Upgrades UE4 `BloomCombinePS` (`0xA46C7647` + legacy `0x49CAEB7B` fallback) in-place with an energy-preserving Stiles–Holladay eye-glare curve (`Off / 25% / 50% / 75% / 100%`, default `100%`), scaling cleanly with RenoDX's Bloom slider.
   - **Stage 2 (Post-Tonemap / Pre-UI `FP16`, Default Off):** Optional precompiled signed SM6.0 compute pyramid sharing the exact `GlareBloom.fx` core, allocating **`0` VRAM when Off**. Uses mapped WuWa/RenoDX UI & Tonemapper hashes to inject strictly **before the game HUD** so menus/text stay halo-free, plus a `Skip Videos & Cutscenes (3D Scenes Only)` toggle and hotkey.
   - **Live RenoDX Sync (Optional After Setup):** Auto-reads Peak, Paper White, UI Nits, and Gamma from `[renodx-preset1..3]` (`Auto` follows whichever preset you edited last) without overwriting manual fallback sliders.
     - **Tip:** Once your RenoDX brightness levels are dialed in, you can turn off the RenoDX sync toggles (**Sync Brightness Levels from RenoDX** and **Match Peak Limit to RenoDX Peak Brightness**) and enter those manual values directly—useful if you want to lock in your values without polling RenoDX presets.
@@ -80,7 +80,7 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 ## Why the EOTF Add-on Exists & Estimated Performance vs. `.fx`
 
 - **Why the EOTF Add-on Was Built:** Standard ReShade `.fx` shaders run **after** DLSS/FSR Frame Generation, recalculating full-frame HDR histograms and highlight passes across every synthetic generated frame (`2x`, `3x`, `4x`). Running EOTF Boost as a **Pre-FG add-on** eliminates that Post-Frame-Gen performance loss by computing the curve only **1x per real native frame**.
-- **Eye-Glare Patch (Stage 1):** **`0` FPS cost** (replaces UE4's existing `BloomCombinePS` math in-place instead of adding a multi-pass full-screen `.fx` pyramid).
+- **Eye-Glare Patch (Stage 1):** **No extra rendering passes** (replaces UE4's existing `BloomCombinePS` math in-place instead of adding a multi-pass full-screen `.fx` pyramid).
 - **Pre-FG EOTF Boost (Stage 3):** Runs **`1x` per native rendered frame** rather than `2x–4x` on every Frame-Generated frame — roughly **~3x lower GPU pass cost under 3x Frame Generation** (`~0.260–0.311 ms` Pre-FG `1x` vs. `~0.76–1.04 ms` Post-FG `3x` in 4K RTX 5070 Ti offline DX12 test-arena measurements).
   *(Note: GPU timings above were measured in our offline 4K D3D12 synthetic arena; live in-game timings depend on scene load and driver settings.)*
 

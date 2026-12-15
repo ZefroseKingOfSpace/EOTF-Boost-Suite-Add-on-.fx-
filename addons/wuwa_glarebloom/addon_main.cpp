@@ -1,7 +1,7 @@
 // ============================================================================
 // WuWa_GlareBloom.addon64 / WuWa_GlareBloom_EOTF.addon64
 // Native DirectX 12 ReShade 6.x Add-on for Wuthering Waves:
-//   Stage 1 (Pre-Tonemap, 0 FPS cost):
+//   Stage 1 (Pre-Tonemap, no extra passes):
 //     In-place UE4 BloomCombinePS Stiles-Holladay / CIE eye-glare upgrade
 //   Stage 2 (Post-Tonemap / Pre-UI FP16, optional - default Off):
 //     5-Mip HDR Ocular Glare Compute Pyramid (1/2 .. 1/32)
@@ -248,7 +248,7 @@ bool IsKnownWuWaOutputHash(uint32_t h) {
 // ============================================================================
 
 struct AddonSettings {
-    // Stage 1: Built-in UE4 BloomCombinePS Patch (0 FPS cost)
+    // Stage 1: Built-in UE4 BloomCombinePS Patch (no extra render passes)
     int   native_ue4_glare_step = 4; // 0 = Off, 1 = 25%, 2 = 50%, 3 = 75%, 4 = 100%
 
     // Stage 2: Optional 5-Mip Extra HDR Glow Overlay (defaults Off -> 0 VRAM allocated)
@@ -5769,7 +5769,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 
     // ---- Section 1: Built-In Eye-Glare ----
     bool reset_sec1 = false;
-    if (BeginSectionWithReset("1. Game's Built-In Eye-Glare (Zero FPS Cost)", true, IsNativeGlareSectionModified(g_cfg), reset_sec1)) {
+    if (BeginSectionWithReset("1. Game's Built-In Eye-Glare (No Extra Passes)", true, IsNativeGlareSectionModified(g_cfg), reset_sec1)) {
         static const char *kNativeGlareLabels[] = {
             "Off (Original Game Bloom)",
             "25% Eye-Glare",
@@ -5779,7 +5779,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
         };
         changed |= ComboWithReset("Eye-Glare Strength", g_cfg.native_ue4_glare_step, kDefaults.native_ue4_glare_step,
                                   kNativeGlareLabels, 5,
-                                  "Upgrades the game's built-in bloom to a smoother, more natural eye-glare halo with zero FPS loss.\n"
+                                  "Upgrades the game's built-in bloom to a smoother, more natural eye-glare halo in-place with no extra render passes.\n"
                                   "Use RenoDX's Bloom slider to adjust overall intensity.");
     }
     if (reset_sec1) {
