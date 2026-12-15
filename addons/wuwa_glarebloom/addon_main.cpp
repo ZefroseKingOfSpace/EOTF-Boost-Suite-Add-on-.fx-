@@ -81,8 +81,10 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
 namespace {
 
 constexpr const char *kConfigSection = "WuWa_GlareBloom";
-constexpr const char *kCompanionGlareFx   = "WuWa_GlareBloom.fx";
-constexpr const char *kCompanionGlareTech = "WuWa_GlareBloom";
+constexpr const char *kCompanionGlareFx         = "GlareBloom.fx";
+constexpr const char *kCompanionGlareTech       = "GlareBloom";
+constexpr const char *kLegacyCompanionGlareFx   = "WuWa_GlareBloom.fx";
+constexpr const char *kLegacyCompanionGlareTech = "WuWa_GlareBloom";
 #if WUWA_INCLUDE_EOTF
 constexpr const char *kEotfConfigSection = "FO32U2P_EOTF_PreFG";
 constexpr const char *kCompanionEotfFx   = "EOTF_Boost_FO32U2P_F06_v3.fx";
@@ -1658,10 +1660,16 @@ void EnforceFxCrossLocks(effect_runtime *runtime) {
     if (!disable_glare_fx) {
         g_glare_fx_cross_lock_note.store(false, std::memory_order_release);
     } else {
-        const effect_technique tech = runtime->find_technique(kCompanionGlareFx, kCompanionGlareTech);
-        if (tech.handle != 0 && runtime->get_technique_state(tech)) {
-            runtime->set_technique_state(tech, false);
-            g_glare_fx_cross_lock_note.store(true, std::memory_order_release);
+        const std::pair<const char *, const char *> targets[2] = {
+            { kCompanionGlareFx, kCompanionGlareTech },
+            { kLegacyCompanionGlareFx, kLegacyCompanionGlareTech }
+        };
+        for (const auto &t : targets) {
+            const effect_technique tech = runtime->find_technique(t.first, t.second);
+            if (tech.handle != 0 && runtime->get_technique_state(tech)) {
+                runtime->set_technique_state(tech, false);
+                g_glare_fx_cross_lock_note.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -1686,7 +1694,8 @@ bool OnReShadeSetTechniqueState(effect_runtime *runtime, effect_technique techni
     size_t sz = sizeof(name);
     runtime->get_technique_name(technique, name, &sz);
 
-    if (g_bloom_active_fast.load(std::memory_order_acquire) && std::strcmp(name, kCompanionGlareTech) == 0) {
+    if (g_bloom_active_fast.load(std::memory_order_acquire) &&
+        (std::strcmp(name, kCompanionGlareTech) == 0 || std::strcmp(name, kLegacyCompanionGlareTech) == 0)) {
         g_glare_fx_cross_lock_note.store(true, std::memory_order_release);
         return true;
     }
@@ -5731,7 +5740,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 
     if (g_glare_fx_cross_lock_note.load(std::memory_order_acquire)) {
         ImGui::TextColored(ImVec4(0.65f, 0.85f, 1.00f, 1.0f),
-            "Auto-disabled matching WuWa_GlareBloom.fx shader to prevent double glow.");
+            "Auto-disabled matching GlareBloom.fx shader to prevent double glow.");
     }
 
 #if WUWA_INCLUDE_EOTF

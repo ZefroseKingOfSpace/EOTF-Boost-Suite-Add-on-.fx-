@@ -25,7 +25,9 @@ Unified single-source collection of ReShade `.fx` HDR shaders and native DirectX
   - All `26/26` mapped UI shaders and `108/108` Output/Tonemapper shaders (both game hashes and RenoDX replacement DXILs) match `addons/wuwa_glarebloom/addon_main.cpp`, and UE4 `BloomCombinePS` (`0xA46C7647`) has zero bytecode replacement conflicts.
   - `[renodx-preset1..3]` INI sync (`ToneMapPeakNits`, `ToneMapGameNits`, `ToneMapUINits`, `SwapChainGammaCorrection`) is intact.
   - RenoDX `v0.2026.1213.2309` automatically adds itself to `[ADDON] LoadFromDllMain` in `ReShade.ini` (expect a one-time game restart prompt on first launch for early DLSS-FG hooks). Our add-ons do **not** require `LoadFromDllMain` and coexist cleanly.
-- **Display Target (EOTF Boost):** Tuned specifically for **Gigabyte AORUS FO32U2P** on firmware **`F06`** (`HDR Peak 1000`, `Contrast = 50`, `Dark / Light / Color Enhance = Off`, Windows HDR Calibration `0 / 1080 / 1080`).
+- **Display Target & Custom EOTF Curves:** Calibrated strictly for the **Gigabyte AORUS FO32U2P** on firmware **`F06`** (`HDR Peak 1000`, `Contrast = 50`, `Dark / Light / Color Enhance = Off`, Windows HDR Calibration `0 / 1080 / 1080`).
+  - **Custom Monitor Curves:** If you use a different OLED monitor and want a proper EOTF curve for it, **you're on your own** (edit the anchor table in `shared/fo32u2p_f06_eotf_core.hlsli` or have an AI build one from your display's RTINGS measurements).
+  - **`GlareBloom.fx` Note:** Unlike the Wuthering Waves add-ons and FO32U2P-specific EOTF booster, **`GlareBloom.fx` is game-agnostic** and works in any ReShade 6.x HDR10, Windows Linear HDR (`scRGB`), or SDR game (with RenoDX Pre-UI as an optional mode).
 
 ---
 
@@ -36,10 +38,10 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 | Component | Target File | Status | Role & Summary |
 | :--- | :--- | :--- | :--- |
 | **FO32U2P EOTF `.fx` Shader** | `shaders/EOTF_Boost_FO32U2P_F06_v3.fx` | Standard ReShade 6.x | Self-contained (`0` `#include`s) FO32U2P `F06` HDR brightness compensator countering QD-OLED ABL dimming. |
-| **WuWa GlareBloom `.fx` Shader** | `shaders/WuWa_GlareBloom.fx` | Standard ReShade 6.x | Self-contained (`0` `#include`s) 5-mip HDR ocular glare bloom (`1/2`–`1/32`) with RT firefly suppression & Peak safety shoulder. |
+| **Universal GlareBloom `.fx` Shader** | `shaders/GlareBloom.fx` | Any Game (HDR10 / scRGB / SDR) | Self-contained (`0` `#include`s), game-agnostic 5-mip HDR ocular glare bloom (`1/2`–`1/32`) with RT firefly suppression & Peak safety shoulder. |
 | **WuWa GlareBloom Add-on** | `output/WuWa_GlareBloom.addon64` | Wuthering Waves DX12 | Native Pre-Tonemap eye-glare (`BloomCombinePS` swap, `0` FPS cost) + optional Pre-UI Extra HDR Glow (`0` VRAM when Off) + RenoDX sync. |
-| **Unified WuWa Glare + EOTF Add-on** | `output/WuWa_GlareBloom_EOTF.addon64` | Wuthering Waves DX12 | Everything in `WuWa_GlareBloom.addon64` **plus** Pre-FG FO32U2P `F06` EOTF Boost (`1x` per native frame before DLSS-FG). |
-| **Universal Pre-FG EOTF Add-on** | `output/FO32U2P_EOTF_PreFG.addon64` | **Experimental** | Standalone Pre-FG FO32U2P `F06` EOTF Boost for DX12/DX11 without WuWa bloom. Strictly experimental outside WuWa + RenoDX. |
+| **Unified WuWa Glare + EOTF Add-on** | `output/WuWa_GlareBloom_EOTF.addon64` | Wuthering Waves DX12 | Everything in `WuWa_GlareBloom.addon64` **plus** Pre-FG FO32U2P `F06` EOTF Boost (`1x` per native frame before DLSS-FG, avoiding Post-FG performance loss). |
+| **Universal Pre-FG EOTF Add-on** | `output/FO32U2P_EOTF_PreFG.addon64` | **Experimental** | Standalone Pre-FG FO32U2P `F06` EOTF Boost for DX12/DX11 without WuWa bloom (avoids Post-FG `.fx` performance loss). Strictly experimental outside WuWa + RenoDX. |
 
 ---
 
@@ -52,7 +54,7 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
   - **Fast vs. Full Quality Modes:** `Full` recovers local highlight contrast via half-res bilateral filtering with tile early-out; `Fast` skips those passes for maximum FPS.
   - **Black Floor & Color Safety:** `0.000`-nit QD-OLED black floor via chromaticity-exact Shadow Protection (`1.50` nits default), optional `0.000`-nit-safe Near-Black Lift (Off by default), Highlight Color Protection, and 1024-entry per-frame PQ & scRGB 1D LUTs.
   - **Auto Format & Clean Screenshots:** Automatic HDR10 / scRGB detection (including `10-bit -> PQ` / `16-bit -> scRGB` bit-depth fallback under RenoDX + FG), `Hide Boost in ReShade Screenshots`, 12-band Per-Brightness-Level Fine Tuning, optional motion-aware HDR Sharpening (Off by default), Split-Screen Before/After, purple clipping view, live stats OSD, and plain-English categorized menus.
-- **`shaders/WuWa_GlareBloom.fx`** *(load **before** `EOTF_Boost_FO32U2P_F06_v3.fx`)*
+- **`shaders/GlareBloom.fx`** *(game-agnostic; load **before** `EOTF_Boost_FO32U2P_F06_v3.fx`)*
   - **5-Mip Ocular Glare Pyramid (`1/2` to `1/32`):** 4-tap Karis extract, 13-tap Jimenez downsample, and 9-tap tent upsample shaped by a Stiles–Holladay / CIE ocular PSF (`Natural Eye-Glare Falloff`), `Tight Halo vs. Wide Glow`, `Glow Spread Width`, `Glow Color Richness`, and `Combat & Neon Color Spill`.
   - **Path-Tracing & Wide-Gamut Safe:** Threshold-anchored `Ray-Tracing Sparkle Filter`, Rec.2020 negative-channel preservation, IEEE-754 NaN/Inf sanitization, and non-destructive `Highlight Clipping Protection` (`0.92` default).
   - **Flexible Signal Formats:** Supports `Automatic`, `HDR10`, `Windows Linear HDR (scRGB)`, `Standard Display (SDR)`, and `Before Game HUD (RenoDX Pre-UI)` (`Gamma sRGB / 2.2 / 2.4`), plus optional screen-edge HUD protection and `85%` Paper White auto-threshold scaling.
@@ -62,19 +64,21 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 
 - **`WuWa_GlareBloom.addon64`** *(DX12 — GlareBloom Only, zero EOTF code compiled in)*
   - **Stage 1 (Pre-Tonemap, `0` FPS Cost):** Upgrades UE4 `BloomCombinePS` (`0xA46C7647` + legacy `0x49CAEB7B` fallback) in-place with an energy-preserving Stiles–Holladay eye-glare curve (`Off / 25% / 50% / 75% / 100%`, default `100%`), scaling cleanly with RenoDX's Bloom slider.
-  - **Stage 2 (Post-Tonemap / Pre-UI `FP16`, Default Off):** Optional precompiled signed SM6.0 compute pyramid sharing the exact `WuWa_GlareBloom.fx` core, allocating **`0` VRAM when Off**. Uses mapped WuWa/RenoDX UI & Tonemapper hashes to inject strictly **before the game HUD** so menus/text stay halo-free, plus a `Skip Videos & Cutscenes (3D Scenes Only)` toggle and hotkey.
+  - **Stage 2 (Post-Tonemap / Pre-UI `FP16`, Default Off):** Optional precompiled signed SM6.0 compute pyramid sharing the exact `GlareBloom.fx` core, allocating **`0` VRAM when Off**. Uses mapped WuWa/RenoDX UI & Tonemapper hashes to inject strictly **before the game HUD** so menus/text stay halo-free, plus a `Skip Videos & Cutscenes (3D Scenes Only)` toggle and hotkey.
   - **Live RenoDX Sync:** Auto-reads Peak, Paper White, UI Nits, and Gamma from `[renodx-preset1..3]` (`Auto` follows whichever preset you edited last) without overwriting manual fallback sliders.
 - **`WuWa_GlareBloom_EOTF.addon64`** *(DX12 — Unified GlareBloom + Pre-FG FO32U2P EOTF Boost)*
+  - **Purpose (Why an Add-on Instead of Only `.fx`):** Exists specifically to eliminate the GPU **performance loss of Post-Frame-Generation EOTF calculations**. Standard ReShade `.fx` shaders run after Frame Generation on every generated frame (`2x / 3x / 4x`), wasting GPU time; this add-on hooks **before** Frame Generation so the full EOTF calculation runs **1x per real native frame**.
   - Includes **Stages 1 & 2** plus **Stage 3 (Post-UI / Pre-Frame-Gen `R10G10B10A2` Proxy Backbuffer)** sharing one lock-free D3D12 command tracker.
   - **1x Per Native Frame Before DLSS-FG:** Hooks the composited proxy backbuffer **after** game HUD rendering and **before** `2x / 3x / 4x` Frame Generation, countering panel-wide QD-OLED ABL dimming uniformly across scene + UI, with automatic Standard Post-FG fallback if FG is off.
   - **Zero-Copy Normal Frames + Clean ReShade Screenshots:** Direct target SRV reads on normal frames, `Match Peak Limit to RenoDX Peak Brightness`, live `Pre-FG 1x` / `Post-FG` status with `Boosts/s`, `Presents/s`, and hardware D3D12 `GPU ms` telemetry, `Log 2s Pre-FG Diagnostics`, and a 2-slot GPU-fenced native capture ring so screenshots keep RenoDX + WuWa glare while stripping monitor EOTF boost.
 - **`FO32U2P_EOTF_PreFG.addon64`** *(DX12 + DX11 — **Experimental** Standalone Universal Add-on)*
-  - Standalone Stage 3 Pre-FG FO32U2P `F06` EOTF Boost (`SM 6.0` DXIL + `SM 5.0` DXBC) without WuWa bloom or RenoDX preset sync. See [addons/fo32u2p_prefg_experimental/README.md](addons/fo32u2p_prefg_experimental/README.md).
+  - Standalone Stage 3 Pre-FG FO32U2P `F06` EOTF Boost (`SM 6.0` DXIL + `SM 5.0` DXBC) created for the same reason — avoiding Post-Frame-Gen `.fx` performance loss without WuWa bloom or RenoDX preset sync. See [addons/fo32u2p_prefg_experimental/README.md](addons/fo32u2p_prefg_experimental/README.md).
 
 ---
 
-## Estimated Performance Gains vs. Standalone `.fx`
+## Why the EOTF Add-on Exists & Estimated Performance vs. `.fx`
 
+- **Why the EOTF Add-on Was Built:** Standard ReShade `.fx` shaders run **after** DLSS/FSR Frame Generation, recalculating full-frame HDR histograms and highlight passes across every synthetic generated frame (`2x`, `3x`, `4x`). Running EOTF Boost as a **Pre-FG add-on** eliminates that Post-Frame-Gen performance loss by computing the curve only **1x per real native frame**.
 - **Eye-Glare Patch (Stage 1):** **`0` FPS cost** (replaces UE4's existing `BloomCombinePS` math in-place instead of adding a multi-pass full-screen `.fx` pyramid).
 - **Pre-FG EOTF Boost (Stage 3):** Runs **`1x` per native rendered frame** rather than `2x–4x` on every Frame-Generated frame — roughly **~3x lower GPU pass cost under 3x Frame Generation** (`~0.260–0.311 ms` Pre-FG `1x` vs. `~0.76–1.04 ms` Post-FG `3x` in 4K RTX 5070 Ti offline DX12 test-arena measurements).
   *(Note: GPU timings above were measured in our offline 4K D3D12 synthetic arena; live in-game timings depend on scene load and driver settings.)*
@@ -86,7 +90,7 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 1. Download **`WuWa_HDR_FO32U2P_Suite_Release.zip`** (or any individual `.fx` / `.addon64` file) directly from the repository's **Releases** page — every file sits right at the archive root with zero subfolders.
 2. Install **ReShade `6.8.0`** (with add-on support only if using `.addon64` files; keep ACE anti-cheat risk in mind).
 3. Copy **either** the `.fx` shaders **or** **one** `.addon64` build:
-   - **Standalone `.fx` Shaders:** Copy `WuWa_GlareBloom.fx` and `EOTF_Boost_FO32U2P_F06_v3.fx` into `reshade-shaders/Shaders/` (enable `WuWa_GlareBloom` **before** `EOTF_Boost_FO32U2P_F06_v3`).
+   - **Standalone `.fx` Shaders:** Copy `GlareBloom.fx` and `EOTF_Boost_FO32U2P_F06_v3.fx` into `reshade-shaders/Shaders/` (enable `GlareBloom` **before** `EOTF_Boost_FO32U2P_F06_v3`).
    - **WuWa Add-on:** Copy **either** `WuWa_GlareBloom.addon64` **or** `WuWa_GlareBloom_EOTF.addon64` next to ReShade (`d3d12.dll` / `dxgi.dll`) in `Client\Binaries\Win64\`.
    - *(Optional Experimental Standalone)*: `FO32U2P_EOTF_PreFG.addon64` goes next to ReShade in non-anti-cheat DX12/DX11 titles. Do not run alongside `WuWa_GlareBloom_EOTF.addon64` (it automatically yields if both are present).
 

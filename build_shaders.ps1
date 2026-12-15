@@ -1,7 +1,7 @@
-﻿# ============================================================================
+# ============================================================================
 # build_shaders.ps1 — Unified Single-Source Shader Sync & Signed DXIL/DXBC Build
 # Runs from repository root (invoked by build.bat).
-#   - Splices shared\wuwa_glare_core.hlsli -> shaders\WuWa_GlareBloom.fx
+#   - Splices shared\wuwa_glare_core.hlsli -> shaders\GlareBloom.fx
 #   - Splices shared\fo32u2p_f06_eotf_core.hlsli -> shaders\EOTF_Boost_FO32U2P_F06_v3.fx
 #   - Compiles signed SM6.0 DXIL & SM5.0 DXBC headers via Windows SDK dxc.exe / fxc.exe:
 #       1) addons\wuwa_glarebloom\bloom_combine_dxil.hpp (8 ps_6_0 variants)
@@ -174,11 +174,11 @@ function Splice-FxShader([string]$CorePath, [string]$TplPath, [string]$OutPath, 
 # 1. Splice standalone zero-#include .fx shaders
 Splice-FxShader `
     (Join-Path $SharedDir 'wuwa_glare_core.hlsli') `
-    (Join-Path $ShadersDir 'src\WuWa_GlareBloom.template.fx') `
-    (Join-Path $ShadersDir 'WuWa_GlareBloom.fx') `
+    (Join-Path $ShadersDir 'src\GlareBloom.template.fx') `
+    (Join-Path $ShadersDir 'GlareBloom.fx') `
     '// @@WUWA_GLARE_SHARED_CORE_BEGIN@@' `
     '// @@WUWA_GLARE_SHARED_CORE_END@@' `
-    'shaders\WuWa_GlareBloom.fx'
+    'shaders\GlareBloom.fx'
 
 Splice-FxShader `
     (Join-Path $SharedDir 'fo32u2p_f06_eotf_core.hlsli') `

@@ -1,7 +1,7 @@
 // ============================================================================
-// WuWa_GlareBloom.fx — Standalone 5-Mip HDR Ocular Glare Bloom for ReShade 6.x
-// GENERATED FILE — Do not edit directly; edit shader/src/WuWa_GlareBloom.template.fx
-// or addon/src/wuwa_glare_core.hlsli, then run addon\build.bat.
+// GlareBloom.fx — Standalone 5-Mip HDR Ocular Glare Bloom for ReShade 6.x
+// GENERATED FILE — Do not edit directly; edit shaders/src/GlareBloom.template.fx
+// or shared/wuwa_glare_core.hlsli, then run build.bat.
 // Zero external #include dependencies (self-contained).
 // Math/technical notes:
 //   - 5-mip pyramid (1/2..1/32) using 4-tap Karis extract + 13-tap Jimenez
@@ -1155,9 +1155,9 @@ float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 // Technique
 // ============================================================================
 
-technique WuWa_GlareBloom <
-    ui_label = "WuWa Extra HDR Glow (.fx Fallback)";
-    ui_tooltip = "Adds an extra HDR glow halo around bright lights and emissive effects.\nPlace BEFORE EOTF_Boost_FO32U2P_F06_v3 in your ReShade load order.";
+technique GlareBloom <
+    ui_label = "HDR Ocular Glare Bloom (.fx)";
+    ui_tooltip = "Game-agnostic 5-mip HDR ocular glare bloom (HDR10, scRGB, SDR, or optional RenoDX Pre-UI).\nPlace BEFORE EOTF_Boost_FO32U2P_F06_v3 in your ReShade load order.";
 >
 {
     pass BloomExtract { VertexShader = VS_PostProcess; PixelShader = PS_BloomExtract; RenderTarget = texBloomDown0; }

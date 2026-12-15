@@ -9,10 +9,12 @@
 
 ---
 
-## 1. Compatibility & Experimental Caveat
+## 1. Purpose, Compatibility & Experimental Caveat
 
+- **Why This Add-on Exists:** Standard ReShade `.fx` shaders run **after** DLSS/FSR Frame Generation, losing performance by repeating EOTF boost calculations on every generated frame (`2x / 3x / 4x`). This add-on moves the boost **before** Frame Generation (`1x` per real native frame) to avoid that Post-FG performance loss.
 - Live in-game verification in this project has **only** covered **Wuthering Waves (DX12) + RenoDX `v0.2026.1213.2309`**.
 - Using this standalone universal build across other DX12/DX11 games or DLSS/FSR Frame Generation wrappers is **untested and experimental** (treat it as a clean reference implementation built against ReShade `6.8.0`).
+- **FO32U2P `F06` Curve Only:** If you want a proper EOTF curve for a different OLED monitor, you're on your own (edit `shared/fo32u2p_f06_eotf_core.hlsli` or have an AI generate one from RTINGS data).
 - Written by AI (**Google Antigravity**) under a non-programmer's direction — please inspect `addon_main.cpp` before use.
 
 ## 2. Features & Controls (Shared Core with `.fx`)

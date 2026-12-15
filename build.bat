@@ -22,7 +22,7 @@ if /i "%~1"=="--check" (
 echo ============================================================
 echo  WuWa HDR ^& FO32U2P Suite - Unified Visual Studio Build
 echo  1. shaders\EOTF_Boost_FO32U2P_F06_v3.fx
-echo  2. shaders\WuWa_GlareBloom.fx
+echo  2. shaders\GlareBloom.fx
 echo  3. output\WuWa_GlareBloom.addon64            ^(GlareBloom^)
 echo  4. output\WuWa_GlareBloom_EOTF.addon64       ^(Glare + EOTF^)
 echo  5. output\FO32U2P_EOTF_PreFG.addon64         ^(Experimental^)
@@ -181,7 +181,7 @@ echo.
 echo ============================================================
 echo  SUCCESS! Synchronized deliverables built:
 echo    - shaders\EOTF_Boost_FO32U2P_F06_v3.fx
-echo    - shaders\WuWa_GlareBloom.fx
+echo    - shaders\GlareBloom.fx
 echo    - output\WuWa_GlareBloom.addon64
 echo    - output\WuWa_GlareBloom_EOTF.addon64
 echo    - output\FO32U2P_EOTF_PreFG.addon64 ^(Experimental^)
