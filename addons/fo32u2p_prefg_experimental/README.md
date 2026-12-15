@@ -18,7 +18,7 @@
 ## 2. Features & Controls (Shared Core with `.fx`)
 
 Shares the canonical `shared/fo32u2p_f06_eotf_core.hlsli` + `shared/fo32u2p_eotf_cs.hlsl` math core with `shaders/EOTF_Boost_FO32U2P_F06_v3.fx`:
-- **Pre-Frame-Gen Proxy Ring Detection:** `Automatic` runs **1x per native frame** before DLSS/FSR FG when a full-resolution HDR proxy backbuffer ring is detected (disqualifying mid-frame async-compute `scRGB` targets and falling back to `Standard` Post-FG cleanly).
+- **Pre-Frame-Gen Proxy Ring Detection:** `Automatic` runs **1x per native frame** before DLSS/FSR FG when a full-resolution HDR proxy backbuffer ring is detected (with automatic Standard Post-FG fallback if Frame Generation is off).
 - **`Boost Quality Mode`:** `Full` (half-res bilateral highlight detail pass with tile early-out) or `Fast` (skips highlight passes for max FPS).
 - **`Hide Boost in ReShade Screenshots` (Default On):** 2-slot `io.src` GPU-fenced capture ring so Before/After ReShade screenshots stay un-boosted even under `3x`/`4x` MFG & `SaveBeforeShot=1`.
 - **Auto Cross-Lock & Preset-First INI:** Automatically disables `EOTF_Boost_FO32U2P_F06_v3.fx` while active and saves `[FO32U2P_EOTF_PreFG]` atomically into your active ReShade preset.

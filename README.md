@@ -66,7 +66,7 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
   - **Live RenoDX Sync:** Auto-reads Peak, Paper White, UI Nits, and Gamma from `[renodx-preset1..3]` (`Auto` follows whichever preset you edited last) without overwriting manual fallback sliders.
 - **`WuWa_GlareBloom_EOTF.addon64`** *(DX12 — Unified GlareBloom + Pre-FG FO32U2P EOTF Boost)*
   - Includes **Stages 1 & 2** plus **Stage 3 (Post-UI / Pre-Frame-Gen `R10G10B10A2` Proxy Backbuffer)** sharing one lock-free D3D12 command tracker.
-  - **1x Per Native Frame Before DLSS-FG:** Hooks the composited proxy backbuffer **after** game HUD rendering and **before** `2x / 3x / 4x` Frame Generation (`boosted_resources` taint tracking + Streamline copy taint propagation prevents FG double-boost flicker), countering panel-wide QD-OLED ABL dimming uniformly across scene + UI. Automatically falls back to Standard Post-FG if FG is off.
+  - **1x Per Native Frame Before DLSS-FG:** Hooks the composited proxy backbuffer **after** game HUD rendering and **before** `2x / 3x / 4x` Frame Generation, countering panel-wide QD-OLED ABL dimming uniformly across scene + UI, with automatic Standard Post-FG fallback if FG is off.
   - **Zero-Copy Normal Frames + Clean ReShade Screenshots:** Direct target SRV reads on normal frames, `Match Peak Limit to RenoDX Peak Brightness`, live `Pre-FG 1x` / `Post-FG` status with `Boosts/s`, `Presents/s`, and hardware D3D12 `GPU ms` telemetry, `Log 2s Pre-FG Diagnostics`, and a 2-slot GPU-fenced native capture ring so screenshots keep RenoDX + WuWa glare while stripping monitor EOTF boost.
 - **`FO32U2P_EOTF_PreFG.addon64`** *(DX12 + DX11 — **Experimental** Standalone Universal Add-on)*
   - Standalone Stage 3 Pre-FG FO32U2P `F06` EOTF Boost (`SM 6.0` DXIL + `SM 5.0` DXBC) without WuWa bloom or RenoDX preset sync. See [addons/fo32u2p_prefg_experimental/README.md](addons/fo32u2p_prefg_experimental/README.md).
@@ -76,19 +76,19 @@ Running `build.bat` (or downloading the prebuilt `.zip` from **Releases**) provi
 ## Estimated Performance Gains vs. Standalone `.fx`
 
 - **Eye-Glare Patch (Stage 1):** **`0` FPS cost** (replaces UE4's existing `BloomCombinePS` math in-place instead of adding a multi-pass full-screen `.fx` pyramid).
-- **Pre-FG EOTF Boost (Stage 3):** Runs **`1x` per native rendered frame** rather than `2x–4x` on every Frame-Generated frame — roughly **~3x lower GPU pass cost under 3x Frame Generation** (`~0.260–0.311 ms` Pre-FG `1x` vs. `~0.76–1.04 ms` Post-FG `3x` in 4K RTX 5070 Ti offline DX12 test-arena measurements), while eliminating FG brightness flicker.
+- **Pre-FG EOTF Boost (Stage 3):** Runs **`1x` per native rendered frame** rather than `2x–4x` on every Frame-Generated frame — roughly **~3x lower GPU pass cost under 3x Frame Generation** (`~0.260–0.311 ms` Pre-FG `1x` vs. `~0.76–1.04 ms` Post-FG `3x` in 4K RTX 5070 Ti offline DX12 test-arena measurements).
   *(Note: GPU timings above were measured in our offline 4K D3D12 synthetic arena; live in-game timings depend on scene load and driver settings.)*
 
 ---
 
 ## Prebuilt Download & Manual Installation
 
-1. Download **`WuWa_HDR_FO32U2P_Suite_Release.zip`** from the repository's **Releases** page.
+1. Download **`WuWa_HDR_FO32U2P_Suite_Release.zip`** (or any individual `.fx` / `.addon64` file) directly from the repository's **Releases** page — every file sits right at the archive root with zero subfolders.
 2. Install **ReShade `6.8.0`** (with add-on support only if using `.addon64` files; keep ACE anti-cheat risk in mind).
 3. Copy **either** the `.fx` shaders **or** **one** `.addon64` build:
-   - **Standalone `.fx` Shaders:** Copy `Shaders/WuWa_GlareBloom.fx` and `Shaders/EOTF_Boost_FO32U2P_F06_v3.fx` into `reshade-shaders/Shaders/` (enable `WuWa_GlareBloom` **before** `EOTF_Boost_FO32U2P_F06_v3`).
-   - **WuWa Add-on:** Copy **either** `Addons_WuWa/WuWa_GlareBloom.addon64` **or** `Addons_WuWa/WuWa_GlareBloom_EOTF.addon64` next to ReShade (`d3d12.dll` / `dxgi.dll`) in `Client\Binaries\Win64\`.
-   - *(Optional Experimental Standalone)*: `Addon_Universal_Experimental/FO32U2P_EOTF_PreFG.addon64` goes next to ReShade in non-anti-cheat DX12/DX11 titles. Do not run alongside `WuWa_GlareBloom_EOTF.addon64` (it automatically yields if both are present).
+   - **Standalone `.fx` Shaders:** Copy `WuWa_GlareBloom.fx` and `EOTF_Boost_FO32U2P_F06_v3.fx` into `reshade-shaders/Shaders/` (enable `WuWa_GlareBloom` **before** `EOTF_Boost_FO32U2P_F06_v3`).
+   - **WuWa Add-on:** Copy **either** `WuWa_GlareBloom.addon64` **or** `WuWa_GlareBloom_EOTF.addon64` next to ReShade (`d3d12.dll` / `dxgi.dll`) in `Client\Binaries\Win64\`.
+   - *(Optional Experimental Standalone)*: `FO32U2P_EOTF_PreFG.addon64` goes next to ReShade in non-anti-cheat DX12/DX11 titles. Do not run alongside `WuWa_GlareBloom_EOTF.addon64` (it automatically yields if both are present).
 
 ---
 
