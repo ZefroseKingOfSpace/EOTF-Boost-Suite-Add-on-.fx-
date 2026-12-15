@@ -19,7 +19,7 @@ Unified single-source collection of ReShade `.fx` HDR shaders and native DirectX
 
 ## Currently Tested Compatibility
 
-- **Tested Only On:** **Wuthering Waves (DX12, 4K HDR10)** + **RenoDX `v0.2026.1213.2309`** (`2026-12-15` build, HDR10 PQ + built-in `streamline_v2` DLSS Frame Generation). Other games, DX11 titles, and unverified RenoDX builds have **not** been live-tested yet (`FO32U2P_EOTF_PreFG.addon64` is therefore marked **Experimental**).
+- **Tested Only On:** **RTX 5070 Ti** + **Gigabyte AORUS FO32U2P (`F06`, 4K 240 Hz HDR10)** running **Wuthering Waves (DX12)** + **WuWa Enhancer (`v0.2026.1123.2022`)** + **RenoDX `v0.2026.1213.2309`** (`2026-12-15` build, **Passthrough Mode**, HDR10 PQ + built-in `streamline_v2` DLSS Frame Generation). Other games, DX11 titles, and unverified RenoDX builds have **not** been live-tested yet (`FO32U2P_EOTF_PreFG.addon64` is therefore marked **Experimental**).
 - **Required ReShade Version:** **ReShade `6.8.0`** (`API v20`, `Dear ImGui v1.92.5-docking` / `19250`). Do **not** upgrade to ReShade `6.9.0+` — RenoDX `v0.2026.1213.2309` still requests ImGui `19250`, which causes RenoDX's menu overlay to disappear on `6.9.0+`.
 - **RenoDX Compatibility Verified (`v0.2026.1213.2309`):**
   - All `26/26` mapped UI shaders and `108/108` Output/Tonemapper shaders (both game hashes and RenoDX replacement DXILs) match `addons/wuwa_glarebloom/addon_main.cpp`, and UE4 `BloomCombinePS` (`0xA46C7647`) has zero bytecode replacement conflicts.
