@@ -41,6 +41,7 @@
 
 #include "bloom_combine_dxil.hpp"
 #include "wuwa_glare_dxil.hpp"
+#include "fo32u2p_eotf_runtime.hpp"
 #if WUWA_INCLUDE_EOTF
 #include "fo32u2p_eotf_dxil.hpp"
 #endif
@@ -281,139 +282,33 @@ struct AddonSettings {
 
 constexpr AddonSettings kDefaults{};
 
+using fo32_runtime::CheckD3D12TypedUavLoadSupport;
+using fo32_runtime::EnsureCollisionSafePresetBackup;
+using fo32_runtime::FormatBoolIni;
+using fo32_runtime::FormatFloatIni;
+using fo32_runtime::FormatIntIni;
+using fo32_runtime::GetPresetPathString;
+using fo32_runtime::NormalizeColorViewFormat;
+using fo32_runtime::ParseIniBool;
+using fo32_runtime::ParseIniFloat;
+using fo32_runtime::ParseIniInt;
+using fo32_runtime::ReadIniSectionFromFile;
+using fo32_runtime::TrimCopy;
+using fo32_runtime::Utf8ToPath;
+
 #if WUWA_INCLUDE_EOTF
-struct EotfConfig {
-    bool  enable_eotf_boost             = true;
-    int   boost_mode                    = 1;     // 0 = Fast, 1 = Full
-    bool  exclude_from_screenshots      = true;
-    bool  sync_rolloff_from_renodx      = true;  // Smart-link Peak Brightness Limit to RenoDX Peak when synced
-    float max_apl_boost_strength        = 1.00f;
-    float boost_roll_off                = 1080.0f;
-    float highlight_contrast_strength   = 75.0f;
-    bool  enable_shadow_protection      = true;
-    float shadow_protect_nits           = 1.50f;
-    bool  enable_near_black_lift        = false;
-    float near_black_lift_nits          = 0.20f;
-    bool  enable_color_preserve         = false;
-    float color_preserving_boost_pct    = 100.0f;
+using fo32_runtime::ComputeEotfNeed;
+using fo32_runtime::DetectSwapchainInputMode;
+using fo32_runtime::EotfAddonCB;
+using fo32_runtime::IsScreenshotHotkeyPressed;
+using fo32_runtime::IsSwapchainHdrFormat;
 
-    // Collapsed: Per-Brightness-Level Fine Tuning
-    bool  enable_per_apl_boost_strength = true;
-    float per_apl_03                    = 0.40f;
-    float per_apl_05                    = 0.80f;
-    float per_apl_07                    = 0.90f;
-    float per_apl_10                    = 0.80f;
-    float per_apl_14                    = 0.65f;
-    float per_apl_18                    = 0.54f;
-    float per_apl_22                    = 0.50f;
-    float per_apl_25                    = 0.50f;
-    float per_apl_35                    = 0.50f;
-    float per_apl_50                    = 0.50f;
-    float per_apl_75                    = 0.50f;
-    float per_apl_100                   = 0.50f;
-
-    // Collapsed: Optional HDR Sharpening
-    bool  enable_neural_sharpen         = false;
-    float neural_sharpen_intensity      = 0.25f;
-    float neural_sharpen_motion_boost   = 0.00f;
-
-    // Collapsed: Compare & Warning Tools
-    bool  enable_split_screen_compare   = false;
-    float split_screen_position         = 0.50f;
-    bool  enable_highlight_clip_view    = false;
-    bool  show_osd                      = false;
-    float osd_brightness                = 0.50f;
-
-    // Collapsed: Advanced
-    int   hook_timing                   = 0;     // 0 = Automatic (Before Frame Gen), 1 = Force Standard
-    float near_black_lift_range_nits    = 10.0f;
-    float color_preserving_boost_knee   = 0.85f;
-    float boost_roll_off_shape          = 1.25f;
-    float transition_speed              = 0.15f;
-    float transition_fall_scale         = 0.65f;
-    int   apl_measurement_rate          = 120;
-    float compensation_freeze_apl_pct   = 0.0f;
-    float apl_reference_white_nits      = 1000.0f;
-    int   apl_input_mode                = 2;     // 0 = Windows Linear HDR, 1 = HDR10, 2 = Auto
-    float signal_reference_nits         = 80.0f;
-    int   apl_metric_mode               = 0;     // 0 = Luma, 1 = RGB Mean, 2 = Blend
-    float apl_metric_blend_max_weight   = 50.0f;
-    float low_apl_lift                  = 1.0f;
-    float low_apl_lift_cutoff_pct       = 3.0f;
-    int   hotkey_eotf                   = 0;
+struct EotfConfig : fo32_runtime::EotfConfig {
+    bool sync_rolloff_from_renodx = true;  // Smart-link Peak Brightness Limit to RenoDX Peak when synced
+    int  hotkey_eotf              = 0;
 };
 
 constexpr EotfConfig kEotfDefaults{};
-
-struct alignas(16) EotfAddonCB {
-    uint32_t BufferWidth;
-    uint32_t BufferHeight;
-    float    BufferRcpWidth;
-    float    BufferRcpHeight;
-
-    uint32_t MeasurementClockMs;
-    uint32_t EnableEOTFBoost;
-    uint32_t BoostMode;
-    int32_t  EffectiveInputMode;
-
-    float    MaxAPLBoostStrength;
-    float    BoostRollOff;
-    float    HighlightContrastStrength;
-    uint32_t EnableShadowProtection;
-
-    float    ShadowProtectNits;
-    uint32_t EnableNearBlackLift;
-    float    NearBlackLiftNits;
-    float    NearBlackLiftRangeNits;
-
-    uint32_t EnableColorPreserve;
-    float    ColorPreservingBoostPercent;
-    float    ColorPreservingBoostKnee;
-    float    BoostRollOffShape;
-
-    uint32_t EnablePerAPLBoostStrength;
-    uint32_t APLMeasurementRate;
-    float    TransitionSpeed;
-    float    TransitionFallScale;
-
-    float    PerAPLStrength03_10[4];
-    float    PerAPLStrength14_25[4];
-    float    PerAPLStrength35_100[4];
-
-    float    CompensationFreezeAPLPercent;
-    float    APLReferenceWhiteNits;
-    float    SignalReferenceNits;
-    float    LowAPLLift;
-
-    float    LowAPLLiftCutoffPercent;
-    int32_t  APLMetricMode;
-    float    APLMetricBlendMaxWeight;
-    uint32_t EnableNeuralSharpen;
-
-    float    NeuralSharpenIntensity;
-    float    NeuralSharpenMotionBoost;
-    uint32_t EnableSplitScreenCompare;
-    float    SplitScreenPosition;
-
-    uint32_t EnableHighlightClippingView;
-    uint32_t ShowOSD;
-    float    OSDBrightness;
-    uint32_t RollingPhases;
-
-    uint32_t TileCountX;
-    uint32_t TileCountY;
-    uint32_t RollingRowSlots;
-    uint32_t HalfWidth;
-
-    uint32_t HalfHeight;
-    uint32_t Pad0;
-    uint32_t Pad1;
-    uint32_t Pad2;
-};
-
-static_assert(sizeof(EotfAddonCB) == 240, "EotfAddonCB must stay 240 bytes (60 DWORDs)");
-static_assert((sizeof(EotfAddonCB) % 16) == 0, "EotfAddonCB must be 16-byte aligned");
-static_assert((sizeof(EotfAddonCB) / sizeof(uint32_t)) + 3 <= 64, "DX12 root signature 64-DWORD budget");
 #endif // WUWA_INCLUDE_EOTF
 
 struct PresetSnapshot {
@@ -508,11 +403,18 @@ struct RetiredGpuObject {
 };
 
 struct GpuState {
-    // Shared swapchain metadata
+    // Shared swapchain metadata & D3D12 zero-copy view caches (used by both Stage 2 Glare and Stage 3 EOTF)
     std::atomic<uint32_t> bb_width{ 0 };
     std::atomic<uint32_t> bb_height{ 0 };
     std::atomic<uint32_t> bb_format{ 0 };
     std::atomic<int>      bb_color_space{ static_cast<int>(color_space::unknown) };
+    std::atomic<bool>     bb_supports_srv{ false };
+    std::atomic<bool>     bb_supports_uav{ false };
+    bool                  d3d12_typed_uav_load = false;
+
+    // Cached SRVs/UAVs for zero-copy normal-frame reads & D3D12 in-place typed-UAV writes
+    std::unordered_map<uint64_t, resource_view> target_srv_cache;
+    std::unordered_map<uint64_t, resource_view> target_uav_cache;
 
     // Fenced command-queue timeline retirement (eliminates worker-thread queue->wait_idle())
     fence                         retire_fence{ 0 };
@@ -530,6 +432,7 @@ struct GpuState {
     pipeline        cs_bloom_down{ 0 };
     pipeline        cs_bloom_up{ 0 };
     pipeline        cs_composite{ 0 };
+    pipeline        cs_composite_inplace{ 0 };
 
     uint32_t  mip_width = 0;
     uint32_t  mip_height = 0;
@@ -549,6 +452,8 @@ struct GpuState {
     EotfStageGpu st_hl_h;
     EotfStageGpu st_hl_v;
     EotfStageGpu st_main;
+    EotfStageGpu st_main_inplace;
+    EotfStageGpu st_inv_shot;
 
     sampler      smp_point{ 0 };
     sampler      smp_linear{ 0 };
@@ -562,9 +467,6 @@ struct GpuState {
     bool         ts_in_flight[kTsSlots]{};
     uint32_t     ts_next_slot     = 0;
     int          last_imm_ts_slot = -1;
-
-    // Cached SRVs for zero-copy normal-frame reads directly from Pre-FG / shader-readable targets
-    std::unordered_map<uint64_t, resource_view> target_srv_cache;
 
     bool  eotf_persistent_ready = false;
     Tex2D tex_apl;
@@ -590,7 +492,6 @@ struct GpuState {
 
     EotfIoRing eotf_io;
 
-    std::atomic<bool>     bb_supports_srv{ false };
     std::atomic<bool>     running_prefg{ false };
     std::atomic<uint32_t> boost_count_win{ 0 };
     std::atomic<uint32_t> present_count_win{ 0 };
@@ -881,11 +782,6 @@ inline bool ComputeBloomActive(const AddonSettings &cfg) {
 }
 
 #if WUWA_INCLUDE_EOTF
-inline bool ComputeEotfNeed(const EotfConfig &ec) {
-    return ec.enable_eotf_boost || ec.enable_neural_sharpen ||
-           ec.enable_split_screen_compare || ec.enable_highlight_clip_view || ec.show_osd;
-}
-
 inline bool EotfPausedForStandalone() {
     return g_pause_eotf_for_standalone_addon.load(std::memory_order_acquire);
 }
@@ -1019,138 +915,13 @@ bool IsGameWindowFocused() {
 }
 
 // ============================================================================
-// Preset-First Atomic INI Persistence & RenoDX Sync
+// Preset-First Atomic INI Persistence & RenoDX Sync (helpers from fo32_runtime)
 // ============================================================================
-
-std::string TrimCopy(std::string s) {
-    auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-    while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-    while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
-    return s;
-}
-
-bool ParseIniBool(const std::string &v, bool fallback) {
-    std::string t = TrimCopy(v);
-    for (char &c : t) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
-    if (t == "1" || t == "true" || t == "yes" || t == "on") return true;
-    if (t == "0" || t == "false" || t == "no" || t == "off") return false;
-    return fallback;
-}
-
-int ParseIniInt(const std::string &v, int fallback) {
-    std::string t = TrimCopy(v);
-    if (t.empty()) return fallback;
-    char *endp = nullptr;
-    long val = std::strtol(t.c_str(), &endp, 10);
-    if (endp == t.c_str()) return fallback;
-    return static_cast<int>(val);
-}
-
-float ParseIniFloat(const std::string &v, float fallback) {
-    std::string t = TrimCopy(v);
-    if (t.empty()) return fallback;
-    char *endp = nullptr;
-    float val = std::strtof(t.c_str(), &endp);
-    if (endp == t.c_str() || !std::isfinite(val)) return fallback;
-    return val;
-}
-
-std::string FormatBoolIni(bool v) { return v ? "1" : "0"; }
-std::string FormatIntIni(int v) { return std::to_string(v); }
-std::string FormatFloatIni(float v) {
-    char buf[48] = {};
-    std::snprintf(buf, sizeof(buf), "%.6f", static_cast<double>(v));
-    std::string s(buf);
-    if (s.find('.') != std::string::npos) {
-        while (!s.empty() && s.back() == '0') s.pop_back();
-        if (!s.empty() && s.back() == '.') s.push_back('0');
-    }
-    return s;
-}
-
-std::filesystem::path Utf8ToPath(const std::string &utf8) {
-    if (utf8.empty()) return {};
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (wlen <= 0) return std::filesystem::path(utf8);
-    std::wstring w(static_cast<size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), wlen);
-    return std::filesystem::path(w);
-}
-
-std::unordered_map<std::string, std::string> ReadIniSectionFromFile(const std::string &path_utf8, const char *section_name) {
-    std::unordered_map<std::string, std::string> out;
-    if (path_utf8.empty()) return out;
-
-    std::error_code ec;
-    const std::filesystem::path p = Utf8ToPath(path_utf8);
-    if (!std::filesystem::exists(p, ec)) return out;
-
-    std::ifstream in(p, std::ios::in | std::ios::binary);
-    if (!in) return out;
-
-    std::string line;
-    bool in_sec = false;
-    bool first_line = true;
-    while (std::getline(in, line)) {
-        if (first_line) {
-            first_line = false;
-            if (line.size() >= 3 &&
-                static_cast<unsigned char>(line[0]) == 0xEF &&
-                static_cast<unsigned char>(line[1]) == 0xBB &&
-                static_cast<unsigned char>(line[2]) == 0xBF) {
-                line.erase(0, 3);
-            }
-        }
-        std::string t = TrimCopy(line);
-        if (t.empty() || t[0] == ';' || t[0] == '#') continue;
-        if (t.front() == '[' && t.back() == ']') {
-            std::string sec = TrimCopy(t.substr(1, t.size() - 2));
-            in_sec = (_stricmp(sec.c_str(), section_name) == 0);
-            continue;
-        }
-        if (!in_sec) continue;
-        size_t eq = t.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = TrimCopy(t.substr(0, eq));
-        std::string v = TrimCopy(t.substr(eq + 1));
-        if (!k.empty()) out[k] = v;
-    }
-    return out;
-}
 
 struct IniSectionBlock {
     const char *name;
     std::vector<std::pair<std::string, std::string>> pairs;
 };
-
-void EnsureCollisionSafePresetBackup(const std::filesystem::path &target) {
-    static std::mutex s_bak_mutex;
-    static std::unordered_set<std::wstring> s_backed_up_this_session;
-
-    std::lock_guard<std::mutex> lock(s_bak_mutex);
-    const std::wstring key = target.wstring();
-    if (s_backed_up_this_session.find(key) != s_backed_up_this_session.end())
-        return;
-
-    const std::filesystem::path primary_bak(key + L".bak");
-    if (CopyFileW(target.c_str(), primary_bak.c_str(), TRUE)) {
-        s_backed_up_this_session.insert(key);
-        return;
-    }
-    if (GetLastError() == ERROR_FILE_EXISTS) {
-        const DWORD pid = GetCurrentProcessId();
-        for (uint32_t seq = 1; seq <= 256; ++seq) {
-            const std::filesystem::path alt_bak(
-                key + L"." + std::to_wstring(pid) + L"_" + std::to_wstring(seq) + L".bak");
-            if (CopyFileW(target.c_str(), alt_bak.c_str(), TRUE)) {
-                s_backed_up_this_session.insert(key);
-                return;
-            }
-            if (GetLastError() != ERROR_FILE_EXISTS)
-                break;
-        }
-    }
-}
 
 bool AtomicUpdateIniSections(const std::string &path_utf8, const std::vector<IniSectionBlock> &sections) {
     if (path_utf8.empty() || sections.empty()) return false;
@@ -1265,15 +1036,6 @@ bool AtomicUpdateIniSections(const std::string &path_utf8, const std::vector<Ini
     return true;
 }
 
-std::string GetPresetPathString(effect_runtime *runtime) {
-    if (!runtime) return {};
-    char buf[1024] = {};
-    size_t sz = sizeof(buf);
-    runtime->get_current_preset_path(buf, &sz);
-    if (buf[0] == '\0') return {};
-    return std::string(buf);
-}
-
 std::vector<std::pair<std::string, std::string>> SerializeGlarePairs(const AddonSettings &c) {
     return {
         { "EnableBloom",             FormatBoolIni(c.enable_bloom) },
@@ -1324,119 +1086,16 @@ void ApplyGlareKeyValue(const std::string &key, const std::string &val, AddonSet
 
 #if WUWA_INCLUDE_EOTF
 std::vector<std::pair<std::string, std::string>> SerializeEotfPairs(const EotfConfig &c) {
-    return {
-        { "EnableEOTFBoost",              FormatBoolIni(c.enable_eotf_boost) },
-        { "BoostMode",                    FormatIntIni(c.boost_mode) },
-        { "ExcludeFromScreenshots",       FormatBoolIni(c.exclude_from_screenshots) },
-        { "SyncRollOffWithRenoDX",        FormatBoolIni(c.sync_rolloff_from_renodx) },
-        { "MaxAPLBoostStrength",          FormatFloatIni(c.max_apl_boost_strength) },
-        { "BoostRollOff",                 FormatFloatIni(c.boost_roll_off) },
-        { "HighlightContrastStrength",    FormatFloatIni(c.highlight_contrast_strength) },
-        { "EnableShadowProtection",       FormatBoolIni(c.enable_shadow_protection) },
-        { "ShadowProtectNits",            FormatFloatIni(c.shadow_protect_nits) },
-        { "EnableNearBlackLift",          FormatBoolIni(c.enable_near_black_lift) },
-        { "NearBlackLiftNits",            FormatFloatIni(c.near_black_lift_nits) },
-        { "EnableColorPreserve",          FormatBoolIni(c.enable_color_preserve) },
-        { "ColorPreservingBoostPercent",  FormatFloatIni(c.color_preserving_boost_pct) },
-
-        { "EnablePerAPLBoostStrength",    FormatBoolIni(c.enable_per_apl_boost_strength) },
-        { "APLBoostStrength03",           FormatFloatIni(c.per_apl_03) },
-        { "APLBoostStrength05",           FormatFloatIni(c.per_apl_05) },
-        { "APLBoostStrength07",           FormatFloatIni(c.per_apl_07) },
-        { "APLBoostStrength10",           FormatFloatIni(c.per_apl_10) },
-        { "APLBoostStrength14",           FormatFloatIni(c.per_apl_14) },
-        { "APLBoostStrength18",           FormatFloatIni(c.per_apl_18) },
-        { "APLBoostStrength22",           FormatFloatIni(c.per_apl_22) },
-        { "APLBoostStrength25",           FormatFloatIni(c.per_apl_25) },
-        { "APLBoostStrength35",           FormatFloatIni(c.per_apl_35) },
-        { "APLBoostStrength50",           FormatFloatIni(c.per_apl_50) },
-        { "APLBoostStrength75",           FormatFloatIni(c.per_apl_75) },
-        { "APLBoostStrength100",          FormatFloatIni(c.per_apl_100) },
-
-        { "EnableNeuralSharpen",          FormatBoolIni(c.enable_neural_sharpen) },
-        { "NeuralSharpenIntensity",       FormatFloatIni(c.neural_sharpen_intensity) },
-        { "NeuralSharpenMotionBoost",     FormatFloatIni(c.neural_sharpen_motion_boost) },
-
-        { "EnableSplitScreenCompare",     FormatBoolIni(c.enable_split_screen_compare) },
-        { "SplitScreenPosition",          FormatFloatIni(c.split_screen_position) },
-        { "EnableHighlightClippingView",  FormatBoolIni(c.enable_highlight_clip_view) },
-        { "ShowOSD",                      FormatBoolIni(c.show_osd) },
-        { "OSDBrightness",                FormatFloatIni(c.osd_brightness) },
-
-        { "HookTiming",                   FormatIntIni(c.hook_timing) },
-        { "NearBlackLiftRangeNits",       FormatFloatIni(c.near_black_lift_range_nits) },
-        { "COLOR_PRESERVING_BOOST_KNEE",  FormatFloatIni(c.color_preserving_boost_knee) },
-        { "BoostRollOffShape",            FormatFloatIni(c.boost_roll_off_shape) },
-        { "TransitionSpeed",              FormatFloatIni(c.transition_speed) },
-        { "TransitionFallScale",          FormatFloatIni(c.transition_fall_scale) },
-        { "APLMeasurementRate",           FormatIntIni(c.apl_measurement_rate) },
-        { "CompensationFreezeAPLPercent", FormatFloatIni(c.compensation_freeze_apl_pct) },
-        { "APLReferenceWhiteNits",        FormatFloatIni(c.apl_reference_white_nits) },
-        { "APLInputMode",                 FormatIntIni(c.apl_input_mode) },
-        { "SIGNAL_REFERENCE_NITS",        FormatFloatIni(c.signal_reference_nits) },
-        { "APLMetricMode",                FormatIntIni(c.apl_metric_mode) },
-        { "APLMetricBlendMaxWeight",      FormatFloatIni(c.apl_metric_blend_max_weight) },
-        { "LowAPLLift",                   FormatFloatIni(c.low_apl_lift) },
-        { "LowAPLLiftCutoffPercent",      FormatFloatIni(c.low_apl_lift_cutoff_pct) },
-        { "HotkeyEOTF",                   FormatIntIni(c.hotkey_eotf) }
-    };
+    auto pairs = fo32_runtime::SerializeEotfConfigPairs(c);
+    pairs.emplace_back("SyncRollOffWithRenoDX", FormatBoolIni(c.sync_rolloff_from_renodx));
+    pairs.emplace_back("HotkeyEOTF", FormatIntIni(c.hotkey_eotf));
+    return pairs;
 }
 
 void ApplyEotfKeyValue(const std::string &key, const std::string &val, EotfConfig &c) {
-    if      (key == "EnableEOTFBoost")              c.enable_eotf_boost = ParseIniBool(val, c.enable_eotf_boost);
-    else if (key == "BoostMode")                    c.boost_mode = std::clamp(ParseIniInt(val, c.boost_mode), 0, 1);
-    else if (key == "ExcludeFromScreenshots")       c.exclude_from_screenshots = ParseIniBool(val, c.exclude_from_screenshots);
-    else if (key == "SyncRollOffWithRenoDX")        c.sync_rolloff_from_renodx = ParseIniBool(val, c.sync_rolloff_from_renodx);
-    else if (key == "MaxAPLBoostStrength")          c.max_apl_boost_strength = std::clamp(ParseIniFloat(val, c.max_apl_boost_strength), 0.0f, 2.0f);
-    else if (key == "BoostRollOff")                 c.boost_roll_off = std::clamp(ParseIniFloat(val, c.boost_roll_off), 0.0f, 1500.0f);
-    else if (key == "HighlightContrastStrength")    c.highlight_contrast_strength = std::clamp(ParseIniFloat(val, c.highlight_contrast_strength), 0.0f, 150.0f);
-    else if (key == "EnableShadowProtection")       c.enable_shadow_protection = ParseIniBool(val, c.enable_shadow_protection);
-    else if (key == "ShadowProtectNits")            c.shadow_protect_nits = std::clamp(ParseIniFloat(val, c.shadow_protect_nits), 0.0f, 15.0f);
-    else if (key == "EnableNearBlackLift")          c.enable_near_black_lift = ParseIniBool(val, c.enable_near_black_lift);
-    else if (key == "NearBlackLiftNits")            c.near_black_lift_nits = std::clamp(ParseIniFloat(val, c.near_black_lift_nits), 0.0f, 5.0f);
-    else if (key == "EnableColorPreserve")          c.enable_color_preserve = ParseIniBool(val, c.enable_color_preserve);
-    else if (key == "ColorPreservingBoostPercent")  c.color_preserving_boost_pct = std::clamp(ParseIniFloat(val, c.color_preserving_boost_pct), 0.0f, 100.0f);
-
-    else if (key == "EnablePerAPLBoostStrength")    c.enable_per_apl_boost_strength = ParseIniBool(val, c.enable_per_apl_boost_strength);
-    else if (key == "APLBoostStrength03")           c.per_apl_03  = std::clamp(ParseIniFloat(val, c.per_apl_03), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength05")           c.per_apl_05  = std::clamp(ParseIniFloat(val, c.per_apl_05), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength07")           c.per_apl_07  = std::clamp(ParseIniFloat(val, c.per_apl_07), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength10")           c.per_apl_10  = std::clamp(ParseIniFloat(val, c.per_apl_10), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength14")           c.per_apl_14  = std::clamp(ParseIniFloat(val, c.per_apl_14), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength18")           c.per_apl_18  = std::clamp(ParseIniFloat(val, c.per_apl_18), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength22")           c.per_apl_22  = std::clamp(ParseIniFloat(val, c.per_apl_22), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength25")           c.per_apl_25  = std::clamp(ParseIniFloat(val, c.per_apl_25), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength35")           c.per_apl_35  = std::clamp(ParseIniFloat(val, c.per_apl_35), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength50")           c.per_apl_50  = std::clamp(ParseIniFloat(val, c.per_apl_50), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength75")           c.per_apl_75  = std::clamp(ParseIniFloat(val, c.per_apl_75), 0.0f, 2.0f);
-    else if (key == "APLBoostStrength100")          c.per_apl_100 = std::clamp(ParseIniFloat(val, c.per_apl_100), 0.0f, 2.0f);
-
-    else if (key == "EnableNeuralSharpen")          c.enable_neural_sharpen = ParseIniBool(val, c.enable_neural_sharpen);
-    else if (key == "NeuralSharpenIntensity")       c.neural_sharpen_intensity = std::clamp(ParseIniFloat(val, c.neural_sharpen_intensity), 0.0f, 2.0f);
-    else if (key == "NeuralSharpenMotionBoost")     c.neural_sharpen_motion_boost = std::clamp(ParseIniFloat(val, c.neural_sharpen_motion_boost), 0.0f, 2.0f);
-
-    else if (key == "EnableSplitScreenCompare")     c.enable_split_screen_compare = ParseIniBool(val, c.enable_split_screen_compare);
-    else if (key == "SplitScreenPosition")          c.split_screen_position = std::clamp(ParseIniFloat(val, c.split_screen_position), 0.0f, 1.0f);
-    else if (key == "EnableHighlightClippingView")  c.enable_highlight_clip_view = ParseIniBool(val, c.enable_highlight_clip_view);
-    else if (key == "ShowOSD")                      c.show_osd = ParseIniBool(val, c.show_osd);
-    else if (key == "OSDBrightness")                c.osd_brightness = std::clamp(ParseIniFloat(val, c.osd_brightness), 0.05f, 1.0f);
-
-    else if (key == "HookTiming")                   c.hook_timing = std::clamp(ParseIniInt(val, c.hook_timing), 0, 1);
-    else if (key == "NearBlackLiftRangeNits")       c.near_black_lift_range_nits = std::clamp(ParseIniFloat(val, c.near_black_lift_range_nits), 0.5f, 50.0f);
-    else if (key == "COLOR_PRESERVING_BOOST_KNEE")  c.color_preserving_boost_knee = std::clamp(ParseIniFloat(val, c.color_preserving_boost_knee), 0.50f, 0.98f);
-    else if (key == "BoostRollOffShape")            c.boost_roll_off_shape = std::clamp(ParseIniFloat(val, c.boost_roll_off_shape), 0.25f, 4.0f);
-    else if (key == "TransitionSpeed")              c.transition_speed = std::clamp(ParseIniFloat(val, c.transition_speed), 0.0f, 2.0f);
-    else if (key == "TransitionFallScale")          c.transition_fall_scale = std::clamp(ParseIniFloat(val, c.transition_fall_scale), 0.1f, 2.0f);
-    else if (key == "APLMeasurementRate")           c.apl_measurement_rate = std::clamp(ParseIniInt(val, c.apl_measurement_rate), 30, 360);
-    else if (key == "CompensationFreezeAPLPercent") c.compensation_freeze_apl_pct = std::clamp(ParseIniFloat(val, c.compensation_freeze_apl_pct), 0.0f, 95.0f);
-    else if (key == "APLReferenceWhiteNits")        c.apl_reference_white_nits = std::clamp(ParseIniFloat(val, c.apl_reference_white_nits), 10.0f, 1500.0f);
-    else if (key == "APLInputMode")                 c.apl_input_mode = std::clamp(ParseIniInt(val, c.apl_input_mode), 0, 2);
-    else if (key == "SIGNAL_REFERENCE_NITS")        c.signal_reference_nits = std::clamp(ParseIniFloat(val, c.signal_reference_nits), 1.0f, 200.0f);
-    else if (key == "APLMetricMode")                c.apl_metric_mode = std::clamp(ParseIniInt(val, c.apl_metric_mode), 0, 2);
-    else if (key == "APLMetricBlendMaxWeight")      c.apl_metric_blend_max_weight = std::clamp(ParseIniFloat(val, c.apl_metric_blend_max_weight), 0.0f, 100.0f);
-    else if (key == "LowAPLLift")                   c.low_apl_lift = std::clamp(ParseIniFloat(val, c.low_apl_lift), 1.0f, 1.5f);
-    else if (key == "LowAPLLiftCutoffPercent")      c.low_apl_lift_cutoff_pct = std::clamp(ParseIniFloat(val, c.low_apl_lift_cutoff_pct), 0.5f, 30.0f);
-    else if (key == "HotkeyEOTF")                   c.hotkey_eotf = std::clamp(ParseIniInt(val, c.hotkey_eotf), 0, 255);
+    if (fo32_runtime::ApplyEotfKeyValue(key, val, c)) return;
+    if      (key == "SyncRollOffWithRenoDX") c.sync_rolloff_from_renodx = ParseIniBool(val, c.sync_rolloff_from_renodx);
+    else if (key == "HotkeyEOTF")            c.hotkey_eotf = std::clamp(ParseIniInt(val, c.hotkey_eotf), 0, 255);
 }
 #endif // WUWA_INCLUDE_EOTF
 
@@ -1712,16 +1371,6 @@ bool OnReShadeSetTechniqueState(effect_runtime *runtime, effect_technique techni
 // Common DX12 Resource Helpers
 // ============================================================================
 
-format NormalizeColorViewFormat(format fmt) {
-    switch (fmt) {
-    case format::r10g10b10a2_typeless:  return format::r10g10b10a2_unorm;
-    case format::r16g16b16a16_typeless: return format::r16g16b16a16_float;
-    case format::r8g8b8a8_typeless:     return format::r8g8b8a8_unorm;
-    case format::b8g8r8a8_typeless:     return format::b8g8r8a8_unorm;
-    default:                            return fmt;
-    }
-}
-
 void DestroyTex(device *dev, Tex2D &t) {
     ScopedAddonDispatch guard;
     if (!dev) { t = {}; return; }
@@ -1824,7 +1473,6 @@ void RetireTexLocked(device *dev, Tex2D &t, bool defer = true) {
     DestroyTex(dev, t);
 }
 
-#if WUWA_INCLUDE_EOTF
 void RetireResourceViewLocked(device *dev, resource_view &v, bool defer = true) {
     if (!v.handle) return;
     if (defer && dev && EnsureRetireFenceLocked(dev)) {
@@ -1838,7 +1486,6 @@ void RetireResourceViewLocked(device *dev, resource_view &v, bool defer = true) 
     }
     v = { 0 };
 }
-#endif
 
 void FlushAndDestroyRetireFenceLocked(device *dev) {
     ScopedAddonDispatch guard;
@@ -1912,6 +1559,75 @@ void ReapRetiredGpuObjectsOnPresentLocked(command_queue *queue, device *dev) {
     g_gpu.retired_queue.resize(write_idx);
 }
 
+void DestroyTargetSrvCacheLocked(device *dev, bool defer = true) {
+    if (dev) {
+        for (auto &kv : g_gpu.target_srv_cache) {
+            if (kv.second.handle)
+                RetireResourceViewLocked(dev, kv.second, defer);
+        }
+        for (auto &kv : g_gpu.target_uav_cache) {
+            if (kv.second.handle)
+                RetireResourceViewLocked(dev, kv.second, defer);
+        }
+    }
+    g_gpu.target_srv_cache.clear();
+    g_gpu.target_uav_cache.clear();
+}
+
+resource_view GetOrCreateTargetSrvLocked(device *dev, resource target_res, const resource_desc &tdesc, bool is_swapchain_bb) {
+    if (!dev || !target_res.handle) return { 0 };
+    if (is_swapchain_bb && !g_gpu.bb_supports_srv.load(std::memory_order_acquire))
+        return { 0 };
+    if ((tdesc.usage & resource_usage::shader_resource) == resource_usage::undefined)
+        return { 0 };
+
+    auto it = g_gpu.target_srv_cache.find(target_res.handle);
+    if (it != g_gpu.target_srv_cache.end())
+        return it->second;
+    if (g_gpu.target_srv_cache.size() >= 32) {
+        for (auto &kv : g_gpu.target_srv_cache) {
+            if (kv.second.handle)
+                RetireResourceViewLocked(dev, kv.second, true);
+        }
+        g_gpu.target_srv_cache.clear();
+    }
+
+    const format nf = NormalizeColorViewFormat(tdesc.texture.format);
+    resource_view srv{ 0 };
+    if (!dev->create_resource_view(target_res, resource_usage::shader_resource, resource_view_desc(nf), &srv))
+        return { 0 };
+    g_gpu.target_srv_cache[target_res.handle] = srv;
+    return srv;
+}
+
+resource_view GetOrCreateTargetUavLocked(device *dev, resource target_res, const resource_desc &tdesc, bool is_swapchain_bb) {
+    if (!dev || !target_res.handle || !g_gpu.d3d12_typed_uav_load)
+        return { 0 };
+    if (is_swapchain_bb && !g_gpu.bb_supports_uav.load(std::memory_order_acquire))
+        return { 0 };
+    if ((tdesc.usage & resource_usage::unordered_access) == resource_usage::undefined)
+        return { 0 };
+    const format nf = NormalizeColorViewFormat(tdesc.texture.format);
+    if (nf != format::r10g10b10a2_unorm && nf != format::r16g16b16a16_float)
+        return { 0 };
+
+    auto it = g_gpu.target_uav_cache.find(target_res.handle);
+    if (it != g_gpu.target_uav_cache.end())
+        return it->second;
+    if (g_gpu.target_uav_cache.size() >= 32) {
+        for (auto &kv : g_gpu.target_uav_cache) {
+            if (kv.second.handle)
+                RetireResourceViewLocked(dev, kv.second, true);
+        }
+        g_gpu.target_uav_cache.clear();
+    }
+    resource_view uav{ 0 };
+    if (!dev->create_resource_view(target_res, resource_usage::unordered_access, resource_view_desc(nf), &uav))
+        return { 0 };
+    g_gpu.target_uav_cache[target_res.handle] = uav;
+    return uav;
+}
+
 void DestroyIoPair(device *dev, IoTexPair &io, bool defer = true) {
     RetireTexLocked(dev, io.src, defer);
     RetireTexLocked(dev, io.out, defer);
@@ -1921,6 +1637,7 @@ void DestroyIoPair(device *dev, IoTexPair &io, bool defer = true) {
 }
 
 void DestroyGlareResolutionTexturesLocked(device *dev, bool defer = true) {
+    DestroyTargetSrvCacheLocked(dev, defer);
     DestroyIoPair(dev, g_gpu.io_cache[0], defer);
     DestroyIoPair(dev, g_gpu.io_cache[1], defer);
     for (int i = 0; i < kBloomMips; ++i)
@@ -1940,12 +1657,16 @@ void DestroyGlareGpuLocked(device *dev) {
     kill_pipe(g_gpu.cs_bloom_down);
     kill_pipe(g_gpu.cs_bloom_up);
     kill_pipe(g_gpu.cs_composite);
+    kill_pipe(g_gpu.cs_composite_inplace);
 
     if (g_gpu.linear_sampler.handle) { dev->destroy_sampler(g_gpu.linear_sampler); g_gpu.linear_sampler = { 0 }; }
     if (g_gpu.layout.handle) { dev->destroy_pipeline_layout(g_gpu.layout); g_gpu.layout = { 0 }; }
 
     g_gpu.initialized = false;
     g_gpu.init_failed = false;
+    g_gpu.d3d12_typed_uav_load = false;
+    g_gpu.bb_supports_srv.store(false, std::memory_order_release);
+    g_gpu.bb_supports_uav.store(false, std::memory_order_release);
 }
 
 bool EnsureGlarePipelinesLocked(device *dev) {
@@ -2025,6 +1746,14 @@ bool EnsureGlarePipelinesLocked(device *dev) {
     }
 
     EnsureRetireFenceLocked(dev);
+    g_gpu.d3d12_typed_uav_load = CheckD3D12TypedUavLoadSupport(dev);
+    if (g_gpu.d3d12_typed_uav_load) {
+        if (!CreateComputePipelineFromDxil(dev, g_gpu.layout,
+                                           wu_glare_dxil::kCompInPlaceBlob.dxil,
+                                           wu_glare_dxil::kCompInPlaceBlob.dxil_size,
+                                           "CS_CompositeInPlace", g_gpu.cs_composite_inplace))
+            g_gpu.cs_composite_inplace = { 0 };
+    }
     g_gpu.initialized = true;
     g_gpu.status_msg = "Active";
     return true;
@@ -2184,15 +1913,34 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
     if (is_pre_ui && target_state == resource_usage::render_target)
         cmd->bind_render_targets_and_depth_stencil(0, nullptr, { 0 });
 
-    if (target_state == resource_usage::copy_source) {
-        TransitionTex(cmd, io->src, resource_usage::copy_dest);
+    const bool is_swapchain_bb = !is_pre_ui;
+    const resource_view direct_srv = GetOrCreateTargetSrvLocked(dev, target_res, tdesc, is_swapchain_bb);
+    const bool use_direct_srv = (direct_srv.handle != 0);
+    const resource_view direct_uav = (use_direct_srv && g_gpu.cs_composite_inplace.handle != 0)
+        ? GetOrCreateTargetUavLocked(dev, target_res, tdesc, is_swapchain_bb)
+        : resource_view{ 0 };
+    const bool use_inplace_comp = (direct_uav.handle != 0);
+
+    resource_view active_src_srv = direct_srv;
+    resource_usage target_cur_st = target_state;
+    if (use_direct_srv) {
+        if (target_state != resource_usage::shader_resource) {
+            cmd->barrier(target_res, target_state, resource_usage::shader_resource);
+            target_cur_st = resource_usage::shader_resource;
+        }
     } else {
-        TransitionPair(cmd, target_res, target_state, resource_usage::copy_source,
-                       io->src.res, io->src.state, resource_usage::copy_dest);
-        io->src.state = resource_usage::copy_dest;
+        if (target_state == resource_usage::copy_source) {
+            TransitionTex(cmd, io->src, resource_usage::copy_dest);
+        } else {
+            TransitionPair(cmd, target_res, target_state, resource_usage::copy_source,
+                           io->src.res, io->src.state, resource_usage::copy_dest);
+            io->src.state = resource_usage::copy_dest;
+        }
+        cmd->copy_resource(target_res, io->src.res);
+        TransitionTex(cmd, io->src, resource_usage::shader_resource);
+        active_src_srv = io->src.srv;
+        target_cur_st = resource_usage::copy_source;
     }
-    cmd->copy_resource(target_res, io->src.res);
-    TransitionTex(cmd, io->src, resource_usage::shader_resource);
 
     BindGlareSamplerOnce(cmd);
 
@@ -2201,7 +1949,7 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
     cb.SrcHeight = g_gpu.mip_height;
     cb.DstWidth = g_gpu.bloom_down[0].width;
     cb.DstHeight = g_gpu.bloom_down[0].height;
-    resource_view srvs_be[1] = { io->src.srv };
+    resource_view srvs_be[1] = { active_src_srv };
     DispatchGlarePass(cmd, g_gpu.cs_bloom_extract, cb, srvs_be, 1, g_gpu.bloom_down[0].uav, cb.DstWidth, cb.DstHeight);
     TransitionTex(cmd, g_gpu.bloom_down[0], resource_usage::shader_resource);
 
@@ -2232,20 +1980,29 @@ bool RunBloomOnTarget(command_list *cmd, command_queue *queue_for_wait, device *
         TransitionTex(cmd, g_gpu.bloom_up[i], resource_usage::shader_resource);
     }
 
-    TransitionTex(cmd, io->out, resource_usage::unordered_access);
     cb.SrcWidth = g_gpu.mip_width;
     cb.SrcHeight = g_gpu.mip_height;
     cb.DstWidth = g_gpu.mip_width;
     cb.DstHeight = g_gpu.mip_height;
-    resource_view srvs_comp[3] = { io->src.srv, g_gpu.bloom_up[0].srv, g_gpu.bloom_up[kBloomMips - 2].srv };
-    DispatchGlarePass(cmd, g_gpu.cs_composite, cb, srvs_comp, 3, io->out.uav, cb.DstWidth, cb.DstHeight);
+    if (use_inplace_comp) {
+        if (target_cur_st != resource_usage::unordered_access)
+            cmd->barrier(target_res, target_cur_st, resource_usage::unordered_access);
+        resource_view srvs_ip[2] = { g_gpu.bloom_up[0].srv, g_gpu.bloom_up[kBloomMips - 2].srv };
+        DispatchGlarePass(cmd, g_gpu.cs_composite_inplace, cb, srvs_ip, 2, direct_uav, cb.DstWidth, cb.DstHeight);
+        if (target_state != resource_usage::unordered_access)
+            cmd->barrier(target_res, resource_usage::unordered_access, target_state);
+    } else {
+        TransitionTex(cmd, io->out, resource_usage::unordered_access);
+        resource_view srvs_comp[3] = { active_src_srv, g_gpu.bloom_up[0].srv, g_gpu.bloom_up[kBloomMips - 2].srv };
+        DispatchGlarePass(cmd, g_gpu.cs_composite, cb, srvs_comp, 3, io->out.uav, cb.DstWidth, cb.DstHeight);
 
-    TransitionPair(cmd, io->out.res, resource_usage::unordered_access, resource_usage::copy_source,
-                   target_res, resource_usage::copy_source, resource_usage::copy_dest);
-    cmd->copy_resource(io->out.res, target_res);
-    TransitionPair(cmd, io->out.res, resource_usage::copy_source, resource_usage::unordered_access,
-                   target_res, resource_usage::copy_dest, target_state);
-    io->out.state = resource_usage::unordered_access;
+        TransitionPair(cmd, io->out.res, resource_usage::unordered_access, resource_usage::copy_source,
+                       target_res, target_cur_st, resource_usage::copy_dest);
+        cmd->copy_resource(io->out.res, target_res);
+        TransitionPair(cmd, io->out.res, resource_usage::copy_source, resource_usage::unordered_access,
+                       target_res, resource_usage::copy_dest, target_state);
+        io->out.state = resource_usage::unordered_access;
+    }
     return true;
 }
 
@@ -2315,135 +2072,9 @@ bool IsEotfDiagLogActive() {
     return false;
 }
 
-void DestroyTargetSrvCacheLocked(device *dev, bool defer = true) {
-    if (dev) {
-        for (auto &kv : g_gpu.target_srv_cache) {
-            if (kv.second.handle)
-                RetireResourceViewLocked(dev, kv.second, defer);
-        }
-    }
-    g_gpu.target_srv_cache.clear();
-}
-
-resource_view GetOrCreateTargetSrvLocked(device *dev, resource target_res, const resource_desc &tdesc, bool is_swapchain_bb) {
-    if (!dev || !target_res.handle) return { 0 };
-    if (is_swapchain_bb && !g_gpu.bb_supports_srv.load(std::memory_order_acquire))
-        return { 0 };
-    if ((tdesc.usage & resource_usage::shader_resource) == resource_usage::undefined)
-        return { 0 };
-
-    auto it = g_gpu.target_srv_cache.find(target_res.handle);
-    if (it != g_gpu.target_srv_cache.end())
-        return it->second;
-    if (g_gpu.target_srv_cache.size() >= 32)
-        DestroyTargetSrvCacheLocked(dev);
-
-    const format nf = NormalizeColorViewFormat(tdesc.texture.format);
-    resource_view srv{ 0 };
-    if (!dev->create_resource_view(target_res, resource_usage::shader_resource, resource_view_desc(nf), &srv))
-        return { 0 };
-    g_gpu.target_srv_cache[target_res.handle] = srv;
-    return srv;
-}
-
-struct ScreenshotKeyConfig {
-    uint32_t keycode = 0;
-    bool ctrl = false;
-    bool shift = false;
-    bool alt = false;
-    bool force_modifiers = false;
-};
-
 std::atomic<bool> g_screenshot_pending_next_present{ false };
 std::atomic<bool> g_screenshot_active_this_present{ false };
 std::atomic<int>  g_screenshot_arm_presents{ 0 };
-
-bool IsSwapchainHdrFormat(format fmt) {
-    switch (NormalizeColorViewFormat(fmt)) {
-    case format::r10g10b10a2_unorm:
-    case format::r16g16b16a16_float:
-        return true;
-    default:
-        return false;
-    }
-}
-
-int DetectSwapchainInputMode(color_space cs, format fmt, int user_input_mode) {
-    if (user_input_mode == 0) return 0; // Windows Linear HDR (scRGB)
-    if (user_input_mode == 1) return 1; // HDR10 PQ
-
-    if (cs == color_space::srgb)      return 2; // SDR
-    if (cs == color_space::hdr10_hlg) return 3; // Unsupported HLG
-
-    // Automatic (2): prefer buffer format so FP16 Pre-FG targets on PQ swapchains decode as scRGB,
-    // and unknown (0) under RenoDX + Frame Generation infers cleanly from HDR buffer format.
-    const format nf = NormalizeColorViewFormat(fmt);
-    if (nf == format::r16g16b16a16_float) return 0; // scRGB
-    if (nf == format::r10g10b10a2_unorm)  return 1; // PQ
-
-    if (cs == color_space::scrgb)    return 0;
-    if (cs == color_space::hdr10_pq) return 1;
-    return 3;
-}
-
-ScreenshotKeyConfig ParseKeyDataBuffer(const char *buf, size_t len) {
-    ScreenshotKeyConfig out{};
-    if (!buf || len == 0) return out;
-    uint32_t vals[4] = {};
-    int idx = 0;
-    size_t i = 0;
-    while (i < len && idx < 4) {
-        while (i < len && (buf[i] == '\0' || buf[i] == ',' || buf[i] == ' ' || buf[i] == '\t')) ++i;
-        if (i >= len) break;
-        char *endp = nullptr;
-        unsigned long v = std::strtoul(buf + i, &endp, 10);
-        if (endp == buf + i) break;
-        vals[idx++] = static_cast<uint32_t>(v);
-        i = static_cast<size_t>(endp - buf);
-    }
-    out.keycode = vals[0];
-    out.ctrl = (vals[1] != 0);
-    out.shift = (vals[2] != 0);
-    out.alt = (vals[3] != 0);
-    return out;
-}
-
-ScreenshotKeyConfig ReadScreenshotKeyConfig(effect_runtime *runtime) {
-    ScreenshotKeyConfig cfg{};
-    char buf[128] = {};
-    size_t sz = sizeof(buf);
-    if (reshade::get_config_value(nullptr, "INPUT", "KeyScreenshot", buf, &sz)) {
-        cfg = ParseKeyDataBuffer(buf, sz);
-    } else {
-        sz = sizeof(buf);
-        if (reshade::get_config_value(nullptr, "SCREENSHOT", "KeyScreenshot", buf, &sz)) {
-            cfg = ParseKeyDataBuffer(buf, sz);
-        } else if (runtime) {
-            sz = sizeof(buf);
-            if (reshade::get_config_value(runtime, "INPUT", "KeyScreenshot", buf, &sz))
-                cfg = ParseKeyDataBuffer(buf, sz);
-        }
-    }
-    bool force_mod = false;
-    if (reshade::get_config_value(nullptr, "INPUT", "ForceShortcutModifiers", force_mod))
-        cfg.force_modifiers = force_mod;
-    return cfg;
-}
-
-bool IsScreenshotHotkeyPressed(effect_runtime *runtime) {
-    if (!runtime) return false;
-    const ScreenshotKeyConfig sk = ReadScreenshotKeyConfig(runtime);
-    if (sk.keycode == 0) return false;
-    if (!runtime->is_key_pressed(sk.keycode)) return false;
-
-    const bool ctrl_down  = runtime->is_key_down(VK_CONTROL);
-    const bool shift_down = runtime->is_key_down(VK_SHIFT);
-    const bool alt_down   = runtime->is_key_down(VK_MENU);
-
-    if (sk.force_modifiers)
-        return (ctrl_down == sk.ctrl) && (shift_down == sk.shift) && (alt_down == sk.alt);
-    return (!sk.ctrl || ctrl_down) && (!sk.shift || shift_down) && (!sk.alt || alt_down);
-}
 
 bool IsOwnInternalTextureHandleLocked(uint64_t h) {
     if (!h) return false;
@@ -2617,6 +2248,8 @@ void DestroyEotfGpuLocked(device *dev) {
     DestroyEotfStage(dev, g_gpu.st_hl_h);
     DestroyEotfStage(dev, g_gpu.st_hl_v);
     DestroyEotfStage(dev, g_gpu.st_main);
+    DestroyEotfStage(dev, g_gpu.st_main_inplace);
+    DestroyEotfStage(dev, g_gpu.st_inv_shot);
 
     if (g_gpu.smp_point.handle)  { dev->destroy_sampler(g_gpu.smp_point);  g_gpu.smp_point = { 0 }; }
     if (g_gpu.smp_linear.handle) { dev->destroy_sampler(g_gpu.smp_linear); g_gpu.smp_linear = { 0 }; }
@@ -2645,11 +2278,18 @@ bool EnsureEotfPipelinesLocked(device *dev) {
         !CreateEotfStage(dev, 3, 4, fo32_eotf_dxil::kBuildBlob, "CS_BuildRowHistogram", g_gpu.st_build) ||
         !CreateEotfStage(dev, 7, 8, fo32_eotf_dxil::kSolveBlob, "CS_SolveSmoothAndBuildLUT", g_gpu.st_solve) ||
         !CreateEotfStage(dev, 3, 1, fo32_eotf_dxil::kHlHBlob,   "CS_HL_ExtractAndBilateralH", g_gpu.st_hl_h) ||
-        !CreateEotfStage(dev, 2, 1, fo32_eotf_dxil::kHlVBlob,   "CS_HL_BilateralV", g_gpu.st_hl_v) ||
-        !CreateEotfStage(dev, 8, 1, fo32_eotf_dxil::kMainBlob,  "CS_MainBoost", g_gpu.st_main)) {
+        !CreateEotfStage(dev, 2, 1, fo32_eotf_dxil::kHlVBlob,     "CS_HL_BilateralV", g_gpu.st_hl_v) ||
+        !CreateEotfStage(dev, 8, 1, fo32_eotf_dxil::kMainBlob,    "CS_MainBoost", g_gpu.st_main) ||
+        !CreateEotfStage(dev, 4, 1, fo32_eotf_dxil::kInvShotBlob, "CS_InverseBoostForScreenshot", g_gpu.st_inv_shot)) {
         DestroyEotfGpuLocked(dev);
         g_gpu.eotf_init_failed = true;
         return false;
+    }
+
+    g_gpu.d3d12_typed_uav_load = CheckD3D12TypedUavLoadSupport(dev);
+    if (g_gpu.d3d12_typed_uav_load) {
+        if (!CreateEotfStage(dev, 7, 1, fo32_eotf_dxil::kMainInPlaceBlob, "CS_MainBoostInPlace", g_gpu.st_main_inplace))
+            g_gpu.st_main_inplace = {};
     }
 
     if (dev->check_capability(device_caps::copy_query_heap_results)) {
@@ -2767,78 +2407,7 @@ bool EnsureEotfResolutionTexturesLocked(command_queue *queue, device *dev, uint3
 }
 
 EotfAddonCB BuildEotfAddonCB(uint32_t w, uint32_t h, const EotfConfig &cfg, float eff_rolloff, int eff_mode, uint32_t clock_ms) {
-    EotfAddonCB cb = {};
-    cb.BufferWidth = w;
-    cb.BufferHeight = h;
-    cb.BufferRcpWidth = 1.0f / static_cast<float>((std::max)(w, 1u));
-    cb.BufferRcpHeight = 1.0f / static_cast<float>((std::max)(h, 1u));
-
-    cb.MeasurementClockMs = clock_ms;
-    cb.EnableEOTFBoost = cfg.enable_eotf_boost ? 1u : 0u;
-    cb.BoostMode = static_cast<uint32_t>(std::clamp(cfg.boost_mode, 0, 1));
-    cb.EffectiveInputMode = eff_mode;
-
-    cb.MaxAPLBoostStrength = cfg.max_apl_boost_strength;
-    cb.BoostRollOff = eff_rolloff;
-    cb.HighlightContrastStrength = cfg.highlight_contrast_strength;
-    cb.EnableShadowProtection = cfg.enable_shadow_protection ? 1u : 0u;
-
-    cb.ShadowProtectNits = cfg.shadow_protect_nits;
-    cb.EnableNearBlackLift = cfg.enable_near_black_lift ? 1u : 0u;
-    cb.NearBlackLiftNits = cfg.near_black_lift_nits;
-    cb.NearBlackLiftRangeNits = cfg.near_black_lift_range_nits;
-
-    cb.EnableColorPreserve = cfg.enable_color_preserve ? 1u : 0u;
-    cb.ColorPreservingBoostPercent = cfg.color_preserving_boost_pct;
-    cb.ColorPreservingBoostKnee = cfg.color_preserving_boost_knee;
-    cb.BoostRollOffShape = cfg.boost_roll_off_shape;
-
-    cb.EnablePerAPLBoostStrength = cfg.enable_per_apl_boost_strength ? 1u : 0u;
-    cb.APLMeasurementRate = static_cast<uint32_t>(std::clamp(cfg.apl_measurement_rate, 30, 360));
-    cb.TransitionSpeed = cfg.transition_speed;
-    cb.TransitionFallScale = cfg.transition_fall_scale;
-
-    cb.PerAPLStrength03_10[0] = cfg.per_apl_03;
-    cb.PerAPLStrength03_10[1] = cfg.per_apl_05;
-    cb.PerAPLStrength03_10[2] = cfg.per_apl_07;
-    cb.PerAPLStrength03_10[3] = cfg.per_apl_10;
-
-    cb.PerAPLStrength14_25[0] = cfg.per_apl_14;
-    cb.PerAPLStrength14_25[1] = cfg.per_apl_18;
-    cb.PerAPLStrength14_25[2] = cfg.per_apl_22;
-    cb.PerAPLStrength14_25[3] = cfg.per_apl_25;
-
-    cb.PerAPLStrength35_100[0] = cfg.per_apl_35;
-    cb.PerAPLStrength35_100[1] = cfg.per_apl_50;
-    cb.PerAPLStrength35_100[2] = cfg.per_apl_75;
-    cb.PerAPLStrength35_100[3] = cfg.per_apl_100;
-
-    cb.CompensationFreezeAPLPercent = cfg.compensation_freeze_apl_pct;
-    cb.APLReferenceWhiteNits = cfg.apl_reference_white_nits;
-    cb.SignalReferenceNits = cfg.signal_reference_nits;
-    cb.LowAPLLift = cfg.low_apl_lift;
-
-    cb.LowAPLLiftCutoffPercent = cfg.low_apl_lift_cutoff_pct;
-    cb.APLMetricMode = cfg.apl_metric_mode;
-    cb.APLMetricBlendMaxWeight = cfg.apl_metric_blend_max_weight;
-    cb.EnableNeuralSharpen = cfg.enable_neural_sharpen ? 1u : 0u;
-
-    cb.NeuralSharpenIntensity = cfg.neural_sharpen_intensity;
-    cb.NeuralSharpenMotionBoost = cfg.neural_sharpen_motion_boost;
-    cb.EnableSplitScreenCompare = cfg.enable_split_screen_compare ? 1u : 0u;
-    cb.SplitScreenPosition = cfg.split_screen_position;
-
-    cb.EnableHighlightClippingView = cfg.enable_highlight_clip_view ? 1u : 0u;
-    cb.ShowOSD = cfg.show_osd ? 1u : 0u;
-    cb.OSDBrightness = cfg.osd_brightness;
-    cb.RollingPhases = 6u;
-
-    cb.TileCountX = (w + 31u) / 32u;
-    cb.TileCountY = (h + 31u) / 32u;
-    cb.RollingRowSlots = (cb.TileCountY + cb.RollingPhases - 1u) / cb.RollingPhases;
-    cb.HalfWidth = (w + 1u) / 2u;
-    cb.HalfHeight = (h + 1u) / 2u;
-    return cb;
+    return fo32_runtime::BuildEotfAddonCB(w, h, cfg, eff_rolloff, eff_mode, clock_ms);
 }
 
 void DispatchEotfStage(command_list *cmd, const EotfStageGpu &st, const EotfAddonCB &cb,
@@ -3059,17 +2628,8 @@ void OnInitResource(device *dev, const resource_desc &desc, const subresource_da
     g_fullres_resources[res.handle] = { desc.texture.width, desc.texture.height, desc.texture.format };
 }
 
-void OnDestroyResource(device *dev, resource res) {
+void OnDestroyResourceEotfCleanup(resource res) {
     if (!res.handle) return;
-    {
-        std::lock_guard<std::mutex> glock(g_gpu_mutex);
-        auto sit = g_gpu.target_srv_cache.find(res.handle);
-        if (sit != g_gpu.target_srv_cache.end()) {
-            if (sit->second.handle)
-                RetireResourceViewLocked(dev, sit->second, true);
-            g_gpu.target_srv_cache.erase(sit);
-        }
-    }
     {
         std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
         g_fullres_resources.erase(res.handle);
@@ -3336,26 +2896,47 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
 
             cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::unordered_access, resource_usage::shader_resource);
 
-            const resource_view srvs_m[8] = {
-                active_src_srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_apl_instant.srv,
-                g_gpu.tex_pq_frame_nits.srv, g_gpu.tex_pq_frame_boost.srv,
-                g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
-            };
-            const resource_view uavs_m[1] = { out_tex.uav };
-            DispatchEotfStage(cmd, g_gpu.st_main, cb, srvs_m, 8, uavs_m, 1, smps,
-                              (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
+            const resource_view direct_uav = (use_direct_target_srv && !need_clean_shot_copy &&
+                                              !cfg_snap.enable_neural_sharpen && g_gpu.st_main_inplace.pipe.handle != 0)
+                ? GetOrCreateTargetUavLocked(dev, target_res, tdesc, is_swapchain_bb)
+                : resource_view{ 0 };
+            if (direct_uav.handle != 0) {
+                cmd->barrier(target_res, resource_usage::shader_resource, resource_usage::unordered_access);
+                const resource_view srvs_ip[7] = {
+                    g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_apl_instant.srv,
+                    g_gpu.tex_pq_frame_nits.srv, g_gpu.tex_pq_frame_boost.srv,
+                    g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
+                };
+                const resource_view uavs_ip[1] = { direct_uav };
+                DispatchEotfStage(cmd, g_gpu.st_main_inplace, cb, srvs_ip, 7, uavs_ip, 1, smps,
+                                  (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
 
-            cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::shader_resource, resource_usage::unordered_access);
-            cmd->barrier(6, bar_main, u_srv, u_uav);
+                cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::shader_resource, resource_usage::unordered_access);
+                cmd->barrier(6, bar_main, u_srv, u_uav);
+                if (target_state != resource_usage::unordered_access)
+                    cmd->barrier(target_res, resource_usage::unordered_access, target_state);
+            } else {
+                const resource_view srvs_m[8] = {
+                    active_src_srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_apl_instant.srv,
+                    g_gpu.tex_pq_frame_nits.srv, g_gpu.tex_pq_frame_boost.srv,
+                    g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
+                };
+                const resource_view uavs_m[1] = { out_tex.uav };
+                DispatchEotfStage(cmd, g_gpu.st_main, cb, srvs_m, 8, uavs_m, 1, smps,
+                                  (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
 
-            const resource copy_res[2] = { out_tex.res, target_res };
-            const resource_usage target_cur_st = use_direct_target_srv ? resource_usage::shader_resource : target_state;
-            const resource_usage copy_old[2] = { resource_usage::unordered_access, target_cur_st };
-            const resource_usage copy_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-            cmd->barrier(2, copy_res, copy_old, copy_mid);
-            cmd->copy_resource(out_tex.res, target_res);
-            const resource_usage copy_done[2] = { resource_usage::unordered_access, target_state };
-            cmd->barrier(2, copy_res, copy_mid, copy_done);
+                cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::shader_resource, resource_usage::unordered_access);
+                cmd->barrier(6, bar_main, u_srv, u_uav);
+
+                const resource copy_res[2] = { out_tex.res, target_res };
+                const resource_usage target_cur_st = use_direct_target_srv ? resource_usage::shader_resource : target_state;
+                const resource_usage copy_old[2] = { resource_usage::unordered_access, target_cur_st };
+                const resource_usage copy_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                cmd->barrier(2, copy_res, copy_old, copy_mid);
+                cmd->copy_resource(out_tex.res, target_res);
+                const resource_usage copy_done[2] = { resource_usage::unordered_access, target_state };
+                cmd->barrier(2, copy_res, copy_mid, copy_done);
+            }
         }
 
         if (ts_slot >= 0) {
@@ -3379,6 +2960,28 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
 }
 
 #endif // WUWA_INCLUDE_EOTF
+
+void OnDestroyResource(device *dev, resource res) {
+    if (!res.handle) return;
+    {
+        std::lock_guard<std::mutex> glock(g_gpu_mutex);
+        auto sit = g_gpu.target_srv_cache.find(res.handle);
+        if (sit != g_gpu.target_srv_cache.end()) {
+            if (sit->second.handle)
+                RetireResourceViewLocked(dev, sit->second, true);
+            g_gpu.target_srv_cache.erase(sit);
+        }
+        auto uit = g_gpu.target_uav_cache.find(res.handle);
+        if (uit != g_gpu.target_uav_cache.end()) {
+            if (uit->second.handle)
+                RetireResourceViewLocked(dev, uit->second, true);
+            g_gpu.target_uav_cache.erase(uit);
+        }
+    }
+#if WUWA_INCLUDE_EOTF
+    OnDestroyResourceEotfCleanup(res);
+#endif
+}
 
 // ============================================================================
 // Unified Lock-Free DX12 Command List Tracking & State Restoration
@@ -4695,15 +4298,19 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
         }
     }
 
-#if WUWA_INCLUDE_EOTF
     bool supports_srv = false;
+    bool supports_uav = false;
     if (const uint64_t nat = sc->get_native()) {
         DXGI_SWAP_CHAIN_DESC scd = {};
-        if (SUCCEEDED(reinterpret_cast<IDXGISwapChain *>(nat)->GetDesc(&scd)))
+        if (SUCCEEDED(reinterpret_cast<IDXGISwapChain *>(nat)->GetDesc(&scd))) {
             supports_srv = ((scd.BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0);
+            supports_uav = ((scd.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0);
+        }
     }
     g_gpu.bb_supports_srv.store(supports_srv, std::memory_order_release);
+    g_gpu.bb_supports_uav.store(supports_uav, std::memory_order_release);
 
+#if WUWA_INCLUDE_EOTF
     const uint32_t bb_count = sc->get_back_buffer_count();
     std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
     g_swapchain_backbuffers.clear();
@@ -5163,6 +4770,13 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     if (g_screenshot_pending_next_present.load(std::memory_order_acquire)) {
         g_screenshot_active_this_present.store(true, std::memory_order_release);
         if (was_prefg) {
+            EotfConfig cfg_snap;
+            float eff_rolloff = 1080.0f;
+            {
+                std::lock_guard<std::mutex> lock(g_cfg_mutex);
+                cfg_snap = g_eotf_cfg;
+                eff_rolloff = EffectiveEotfRollOffNitsLocked();
+            }
             std::lock_guard<std::mutex> glock(g_gpu_mutex);
             const resource_desc bb_desc = dev->get_resource_desc(bb);
             const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
@@ -5195,6 +4809,67 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                         const resource_usage done_u[2] = { resource_usage::shader_resource, resource_usage::present };
                         imm->barrier(2, copy_res, mid_u, done_u);
                         queue->flush_immediate_command_list();
+                    }
+                } else if (cfg_snap.enable_eotf_boost &&
+                           g_gpu.st_inv_shot.pipe.handle &&
+                           g_gpu.tex_apl.res.handle &&
+                           g_gpu.tex_boost_params.res.handle &&
+                           g_gpu.tex_pq_frame_nits.res.handle &&
+                           g_gpu.eotf_io.src[0].res.handle &&
+                           g_gpu.eotf_io.out_boost.res.handle) {
+                    // Generated frame under 2x/3x/4x FG before next native OnBarrier:
+                    // strip boost analytically via 16-step monotonic bisection (0.000 ms cost during normal play).
+                    const int eff_mode = DetectSwapchainInputMode(
+                        static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
+                        bb_desc.texture.format,
+                        cfg_snap.apl_input_mode);
+                    if (eff_mode < 2) {
+                        if (command_list *imm = queue->get_immediate_command_list()) {
+                            ScopedAddonDispatch guard;
+                            const resource in_res[2] = { bb, g_gpu.eotf_io.src[0].res };
+                            const resource_usage in_old[2] = { resource_usage::present, resource_usage::shader_resource };
+                            const resource_usage in_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                            imm->barrier(2, in_res, in_old, in_mid);
+                            imm->copy_resource(bb, g_gpu.eotf_io.src[0].res);
+                            const resource_usage in_done[2] = { resource_usage::present, resource_usage::shader_resource };
+                            imm->barrier(2, in_res, in_mid, in_done);
+
+                            const resource meta_res[3] = {
+                                g_gpu.tex_apl.res, g_gpu.tex_boost_params.res, g_gpu.tex_pq_frame_nits.res
+                            };
+                            const resource_usage u_uav[3] = {
+                                resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access
+                            };
+                            const resource_usage u_srv[3] = {
+                                resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource
+                            };
+                            imm->barrier(3, meta_res, u_uav, u_srv);
+
+                            const auto elapsed_ms = static_cast<uint32_t>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - g_gpu.eotf_start_time).count());
+                            const EotfAddonCB cb = BuildEotfAddonCB(bb_desc.texture.width, bb_desc.texture.height,
+                                                                    cfg_snap, eff_rolloff, eff_mode, elapsed_ms);
+                            const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
+                            const resource_view srvs[4] = {
+                                g_gpu.eotf_io.src[0].srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv
+                            };
+                            const resource_view uavs[1] = { g_gpu.eotf_io.out_boost.uav };
+                            DispatchEotfStage(imm, g_gpu.st_inv_shot, cb, srvs, 4, uavs, 1, smps,
+                                              (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1);
+
+                            imm->barrier(3, meta_res, u_srv, u_uav);
+
+                            const resource out_res[2] = { g_gpu.eotf_io.out_boost.res, bb };
+                            const resource_usage out_old[2] = { resource_usage::unordered_access, resource_usage::present };
+                            const resource_usage out_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                            imm->barrier(2, out_res, out_old, out_mid);
+                            imm->copy_resource(g_gpu.eotf_io.out_boost.res, bb);
+                            const resource_usage out_done[2] = { resource_usage::unordered_access, resource_usage::present };
+                            imm->barrier(2, out_res, out_mid, out_done);
+
+                            queue->flush_immediate_command_list();
+                        }
                     }
                 }
             }
@@ -5508,6 +5183,7 @@ void ResetNativeGlareSection(AddonSettings &c) {
 }
 
 bool IsExtraGlowSectionModified(const AddonSettings &c) {
+    // Preserves hotkey_bloom intentionally
     return c.enable_bloom != kDefaults.enable_bloom ||
            std::fabs(c.bloom_intensity - kDefaults.bloom_intensity) > 1e-4f ||
            std::fabs(c.bloom_saturation - kDefaults.bloom_saturation) > 1e-4f ||
@@ -5526,7 +5202,6 @@ void ResetExtraGlowSection(AddonSettings &c) {
 }
 
 bool IsAdvancedGlowSectionModified(const AddonSettings &c) {
-    // Preserves hotkey_bloom intentionally
     return c.strict_3d_only != kDefaults.strict_3d_only ||
            c.auto_scale_from_paper_white != kDefaults.auto_scale_from_paper_white ||
            std::fabs(c.bloom_threshold_nits - kDefaults.bloom_threshold_nits) > 1e-2f ||
@@ -5595,96 +5270,14 @@ void ResetEotfMainSection(EotfConfig &c) {
     c.color_preserving_boost_pct  = kEotfDefaults.color_preserving_boost_pct;
 }
 
-bool IsPerAplSectionModified(const EotfConfig &c) {
-    return c.enable_per_apl_boost_strength != kEotfDefaults.enable_per_apl_boost_strength ||
-           std::fabs(c.per_apl_03 - kEotfDefaults.per_apl_03) > 1e-4f ||
-           std::fabs(c.per_apl_05 - kEotfDefaults.per_apl_05) > 1e-4f ||
-           std::fabs(c.per_apl_07 - kEotfDefaults.per_apl_07) > 1e-4f ||
-           std::fabs(c.per_apl_10 - kEotfDefaults.per_apl_10) > 1e-4f ||
-           std::fabs(c.per_apl_14 - kEotfDefaults.per_apl_14) > 1e-4f ||
-           std::fabs(c.per_apl_18 - kEotfDefaults.per_apl_18) > 1e-4f ||
-           std::fabs(c.per_apl_22 - kEotfDefaults.per_apl_22) > 1e-4f ||
-           std::fabs(c.per_apl_25 - kEotfDefaults.per_apl_25) > 1e-4f ||
-           std::fabs(c.per_apl_35 - kEotfDefaults.per_apl_35) > 1e-4f ||
-           std::fabs(c.per_apl_50 - kEotfDefaults.per_apl_50) > 1e-4f ||
-           std::fabs(c.per_apl_75 - kEotfDefaults.per_apl_75) > 1e-4f ||
-           std::fabs(c.per_apl_100 - kEotfDefaults.per_apl_100) > 1e-4f;
-}
-
-void ResetPerAplSection(EotfConfig &c) {
-    c.enable_per_apl_boost_strength = kEotfDefaults.enable_per_apl_boost_strength;
-    c.per_apl_03  = kEotfDefaults.per_apl_03;  c.per_apl_05  = kEotfDefaults.per_apl_05;
-    c.per_apl_07  = kEotfDefaults.per_apl_07;  c.per_apl_10  = kEotfDefaults.per_apl_10;
-    c.per_apl_14  = kEotfDefaults.per_apl_14;  c.per_apl_18  = kEotfDefaults.per_apl_18;
-    c.per_apl_22  = kEotfDefaults.per_apl_22;  c.per_apl_25  = kEotfDefaults.per_apl_25;
-    c.per_apl_35  = kEotfDefaults.per_apl_35;  c.per_apl_50  = kEotfDefaults.per_apl_50;
-    c.per_apl_75  = kEotfDefaults.per_apl_75;  c.per_apl_100 = kEotfDefaults.per_apl_100;
-}
-
-bool IsSharpenSectionModified(const EotfConfig &c) {
-    return c.enable_neural_sharpen != kEotfDefaults.enable_neural_sharpen ||
-           std::fabs(c.neural_sharpen_intensity - kEotfDefaults.neural_sharpen_intensity) > 1e-4f ||
-           std::fabs(c.neural_sharpen_motion_boost - kEotfDefaults.neural_sharpen_motion_boost) > 1e-4f;
-}
-
-void ResetSharpenSection(EotfConfig &c) {
-    c.enable_neural_sharpen       = kEotfDefaults.enable_neural_sharpen;
-    c.neural_sharpen_intensity    = kEotfDefaults.neural_sharpen_intensity;
-    c.neural_sharpen_motion_boost = kEotfDefaults.neural_sharpen_motion_boost;
-}
-
-bool IsToolsSectionModified(const EotfConfig &c) {
-    return c.enable_split_screen_compare != kEotfDefaults.enable_split_screen_compare ||
-           std::fabs(c.split_screen_position - kEotfDefaults.split_screen_position) > 1e-4f ||
-           c.enable_highlight_clip_view != kEotfDefaults.enable_highlight_clip_view ||
-           c.show_osd != kEotfDefaults.show_osd ||
-           std::fabs(c.osd_brightness - kEotfDefaults.osd_brightness) > 1e-4f;
-}
-
-void ResetToolsSection(EotfConfig &c) {
-    c.enable_split_screen_compare = kEotfDefaults.enable_split_screen_compare;
-    c.split_screen_position       = kEotfDefaults.split_screen_position;
-    c.enable_highlight_clip_view  = kEotfDefaults.enable_highlight_clip_view;
-    c.show_osd                    = kEotfDefaults.show_osd;
-    c.osd_brightness              = kEotfDefaults.osd_brightness;
-}
-
-bool IsAdvancedBoostSectionModified(const EotfConfig &c) {
-    // Preserves hotkey_eotf intentionally
-    return c.hook_timing != kEotfDefaults.hook_timing ||
-           std::fabs(c.near_black_lift_range_nits - kEotfDefaults.near_black_lift_range_nits) > 1e-2f ||
-           std::fabs(c.color_preserving_boost_knee - kEotfDefaults.color_preserving_boost_knee) > 1e-4f ||
-           std::fabs(c.boost_roll_off_shape - kEotfDefaults.boost_roll_off_shape) > 1e-4f ||
-           std::fabs(c.transition_speed - kEotfDefaults.transition_speed) > 1e-4f ||
-           std::fabs(c.transition_fall_scale - kEotfDefaults.transition_fall_scale) > 1e-4f ||
-           c.apl_measurement_rate != kEotfDefaults.apl_measurement_rate ||
-           std::fabs(c.compensation_freeze_apl_pct - kEotfDefaults.compensation_freeze_apl_pct) > 1e-2f ||
-           std::fabs(c.apl_reference_white_nits - kEotfDefaults.apl_reference_white_nits) > 1e-2f ||
-           c.apl_input_mode != kEotfDefaults.apl_input_mode ||
-           std::fabs(c.signal_reference_nits - kEotfDefaults.signal_reference_nits) > 1e-2f ||
-           c.apl_metric_mode != kEotfDefaults.apl_metric_mode ||
-           std::fabs(c.apl_metric_blend_max_weight - kEotfDefaults.apl_metric_blend_max_weight) > 1e-2f ||
-           std::fabs(c.low_apl_lift - kEotfDefaults.low_apl_lift) > 1e-4f ||
-           std::fabs(c.low_apl_lift_cutoff_pct - kEotfDefaults.low_apl_lift_cutoff_pct) > 1e-2f;
-}
-
-void ResetAdvancedBoostSection(EotfConfig &c) {
-    c.hook_timing                 = kEotfDefaults.hook_timing;
-    c.near_black_lift_range_nits  = kEotfDefaults.near_black_lift_range_nits;
-    c.color_preserving_boost_knee = kEotfDefaults.color_preserving_boost_knee;
-    c.boost_roll_off_shape        = kEotfDefaults.boost_roll_off_shape;
-    c.transition_speed            = kEotfDefaults.transition_speed;
-    c.transition_fall_scale       = kEotfDefaults.transition_fall_scale;
-    c.apl_measurement_rate        = kEotfDefaults.apl_measurement_rate;
-    c.compensation_freeze_apl_pct = kEotfDefaults.compensation_freeze_apl_pct;
-    c.apl_reference_white_nits    = kEotfDefaults.apl_reference_white_nits;
-    c.apl_input_mode              = kEotfDefaults.apl_input_mode;
-    c.signal_reference_nits       = kEotfDefaults.signal_reference_nits;
-    c.apl_metric_mode             = kEotfDefaults.apl_metric_mode;
-    c.apl_metric_blend_max_weight = kEotfDefaults.apl_metric_blend_max_weight;
-    c.low_apl_lift                = kEotfDefaults.low_apl_lift;
-    c.low_apl_lift_cutoff_pct     = kEotfDefaults.low_apl_lift_cutoff_pct;
-}
+bool IsPerAplSectionModified(const EotfConfig &c)        { return fo32_runtime::IsEotfPerAplModified(c); }
+void ResetPerAplSection(EotfConfig &c)                   { fo32_runtime::ResetEotfPerApl(c); }
+bool IsSharpenSectionModified(const EotfConfig &c)       { return fo32_runtime::IsEotfSharpenModified(c); }
+void ResetSharpenSection(EotfConfig &c)                  { fo32_runtime::ResetEotfSharpen(c); }
+bool IsToolsSectionModified(const EotfConfig &c)         { return fo32_runtime::IsEotfToolsModified(c); }
+void ResetToolsSection(EotfConfig &c)                    { fo32_runtime::ResetEotfTools(c); }
+bool IsAdvancedBoostSectionModified(const EotfConfig &c) { return fo32_runtime::IsEotfAdvModified(c); }
+void ResetAdvancedBoostSection(EotfConfig &c)            { fo32_runtime::ResetEotfAdv(c); }
 #endif // WUWA_INCLUDE_EOTF
 
 void DrawSettingsOverlay(effect_runtime *runtime) {
@@ -5793,6 +5386,9 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
         changed |= CheckboxWithReset("Enable Extra HDR Glow Overlay", g_cfg.enable_bloom, kDefaults.enable_bloom,
             "Adds an optional wide HDR glow on top of the game's bloom.\n"
             "Off by default (allocates zero extra GPU memory when unchecked).");
+        changed |= HotkeyPicker("Toggle Extra Glow Hotkey", g_cfg.hotkey_bloom,
+            "Click this box and press any key to toggle Extra HDR Glow in-game (Backspace/Delete clears).",
+            any_hotkey_active);
 
         changed |= SliderFloatWithReset("Extra Glow Strength", g_cfg.bloom_intensity, kDefaults.bloom_intensity, 0.0f, 1.0f, "%.2f",
             "Controls how strong the added glow appears around bright lights and glowing effects.");
@@ -5807,10 +5403,6 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 
         bool reset_adv_glow = false;
         if (BeginSectionWithReset("Advanced Glow Controls", false, IsAdvancedGlowSectionModified(g_cfg), reset_adv_glow)) {
-            changed |= HotkeyPicker("Toggle Extra Glow Hotkey", g_cfg.hotkey_bloom,
-                "Click this box and press any key to toggle Extra HDR Glow in-game (Backspace/Delete clears).",
-                any_hotkey_active);
-
             changed |= CheckboxWithReset("Skip Videos & Cutscenes (3D Scenes Only)", g_cfg.strict_3d_only, kDefaults.strict_3d_only,
                 "When checked, extra glow runs only during 3D gameplay and skips pre-rendered videos and 2D screens.");
 
@@ -6140,9 +5732,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
         reshade::register_event<reshade::addon_event::destroy_command_queue>(OnDestroyCommandQueue);
         reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
+        reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
 #if WUWA_INCLUDE_EOTF
         reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
-        reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::register_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
         reshade::register_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
 #endif
@@ -6200,9 +5792,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
 #if WUWA_INCLUDE_EOTF
         reshade::unregister_event<reshade::addon_event::destroy_resource_view>(OnDestroyResourceView);
         reshade::unregister_event<reshade::addon_event::init_resource_view>(OnInitResourceView);
-        reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::unregister_event<reshade::addon_event::init_resource>(OnInitResource);
 #endif
+        reshade::unregister_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
         reshade::unregister_event<reshade::addon_event::destroy_command_queue>(OnDestroyCommandQueue);
         reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);

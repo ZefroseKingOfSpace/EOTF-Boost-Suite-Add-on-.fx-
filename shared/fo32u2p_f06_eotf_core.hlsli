@@ -744,6 +744,129 @@ float SoftLimitBoostScaleCore(float desiredScale, float maxScale, float kneeFrac
     return lerp(max(desiredScale, 1.0), limited, saturate(colorPreservingBoostPercent * 0.01));
 }
 
+// Exact ITU-R BT.2100-2 Rec.2020 linear (nits) <-> ICtCp transforms for constant-hue highlight mapping.
+float3 Rec2020NitsToICtCpCore(float3 rgbNits)
+{
+    float3 c = max(rgbNits, float3(0.0, 0.0, 0.0));
+    float L = dot(c, float3(1688.0 / 4096.0, 2146.0 / 4096.0,  262.0 / 4096.0));
+    float M = dot(c, float3( 683.0 / 4096.0, 2951.0 / 4096.0,  462.0 / 4096.0));
+    float S = dot(c, float3(  99.0 / 4096.0,  309.0 / 4096.0, 3688.0 / 4096.0));
+    float3 lmsP = LinearToPQBT2100(saturate(float3(L, M, S) * 0.0001));
+    float I  = 0.5 * (lmsP.x + lmsP.y);
+    float Ct = dot(lmsP, float3( 6610.0 / 4096.0, -13613.0 / 4096.0,  7003.0 / 4096.0));
+    float Cp = dot(lmsP, float3(17933.0 / 4096.0, -17390.0 / 4096.0,  -543.0 / 4096.0));
+    return float3(I, Ct, Cp);
+}
+
+bool TryICtCpToRec2020NitsInBoxCore(float I, float dL, float dS, float s, float boxLimitNits, out float3 outRgbNits)
+{
+    float3 lmsP = float3(I + s * dL, I - s * dL, I + s * dS);
+    outRgbNits = float3(0.0, 0.0, 0.0);
+    bool valid = false;
+    if (Min3(lmsP) >= 0.0 && Max3(lmsP) <= 1.0)
+    {
+        float3 lms = PQToLinearBT2100(lmsP) * 10000.0;
+        float3 rgb = float3(
+            dot(lms, float3( 3.4366066943, -2.5064521187,  0.0698454243)),
+            dot(lms, float3(-0.7913295556,  1.9836004518, -0.1922708962)),
+            dot(lms, float3(-0.0259498997, -0.0989137147,  1.1248636144))
+        );
+        outRgbNits = rgb;
+        valid = (Min3(rgb) >= -1e-4) && (Max3(rgb) <= boxLimitNits + 1e-3);
+    }
+    return valid;
+}
+
+float ComputeChromaAwarePanelLimitNitsCore(float3 rgbNits, float outputLimitNits, float refWhiteNits)
+{
+    float maxCh = Max3(rgbNits);
+    float minCh = Min3(max(rgbNits, float3(0.0, 0.0, 0.0)));
+    float sat = (maxCh > 1e-6) ? saturate((maxCh - minCh) / maxCh) : 0.0;
+    float satWeight = smoothstep(0.10, 0.60, sat);
+    float panelSafePeak = min(outputLimitNits, max(refWhiteNits, 1.0));
+    return lerp(outputLimitNits, panelSafePeak, satWeight);
+}
+
+// Bake-Off B8 Winner (01_ictcp_constant_hue_chroma_lock): Exact ITU-R BT.2100 ICtCp Constant-Hue
+// Chroma-Lock Roll-Off. Anchors saturated primaries smoothly to min(BoostRollOff, APLReferenceWhiteNits)
+// while keeping neutral white on full BoostRollOff, holds perceptual intensity I_hold, and solves exact
+// constant-hue Rec.2020 gamut membership along (I_hold, s*Ct0, s*Cp0) with zero Bezold-Brucke or clip twist.
+float3 ApplyHighlightColorPreserveRec2020Core(
+    float3 linear2020Nits,
+    float desiredScale,
+    float outputLimitNits,
+    float refWhiteNits,
+    float kneeFraction,
+    float colorPreservingBoostPercent)
+{
+    float3 src = max(linear2020Nits, float3(0.0, 0.0, 0.0));
+    float safeScale = max(desiredScale, 1.0);
+    float3 cDes = src * safeScale;
+    float3 result = cDes;
+    float pct01 = saturate(colorPreservingBoostPercent * 0.01);
+    float maxCh = Max3(src);
+
+    if (pct01 > 1e-6 && maxCh > 1e-6 && safeScale > 1.000001)
+    {
+        float effLimit = ComputeChromaAwarePanelLimitNitsCore(src, outputLimitNits, refWhiteNits);
+        if (maxCh >= effLimit)
+        {
+            result = lerp(cDes, src, pct01);
+        }
+        else
+        {
+            float maxScale = max(effLimit / maxCh, 1.0);
+            float kneeStart = lerp(1.0, maxScale, saturate(kneeFraction));
+            if (safeScale > kneeStart)
+            {
+                float holdScale = SoftLimitBoostScaleFull(safeScale, maxScale, kneeFraction);
+                float3 cHold = src * holdScale;
+                float3 ictcp0 = Rec2020NitsToICtCpCore(src);
+                float cMag0 = length(ictcp0.yz);
+                float3 cProtected = cHold;
+
+                if (cMag0 > 1e-5)
+                {
+                    float I_hold = Rec2020NitsToICtCpCore(cHold).x;
+                    float softCeil = min(Max3(cHold), effLimit);
+                    float dL = 0.0086090370 * ictcp0.y + 0.1110296250 * ictcp0.z;
+                    float dS = 0.5600313357 * ictcp0.y - 0.3206271750 * ictcp0.z;
+
+                    float3 cICtCp = cHold;
+                    float3 tryRgb = float3(0.0, 0.0, 0.0);
+                    if (TryICtCpToRec2020NitsInBoxCore(I_hold, dL, dS, 1.0, softCeil, tryRgb))
+                    {
+                        cICtCp = max(tryRgb, float3(0.0, 0.0, 0.0));
+                    }
+                    else
+                    {
+                        float lo = 0.0;
+                        float hi = 1.0;
+                        [loop]
+                        for (int iter = 0; iter < 7; ++iter)
+                        {
+                            float mid = 0.5 * (lo + hi);
+                            float3 probeRgb = float3(0.0, 0.0, 0.0);
+                            if (TryICtCpToRec2020NitsInBoxCore(I_hold, dL, dS, mid, softCeil, probeRgb))
+                                lo = mid;
+                            else
+                                hi = mid;
+                        }
+                        float3 bestRgb = float3(0.0, 0.0, 0.0);
+                        if (TryICtCpToRec2020NitsInBoxCore(I_hold, dL, dS, lo, softCeil, bestRgb))
+                            cICtCp = max(bestRgb, float3(0.0, 0.0, 0.0));
+                    }
+
+                    float engage = smoothstep(0.0, 1.0, saturate((safeScale - kneeStart) / max(maxScale - kneeStart, 0.05)));
+                    cProtected = lerp(cHold, cICtCp, engage);
+                }
+                result = lerp(cDes, cProtected, pct01);
+            }
+        }
+    }
+    return result;
+}
+
 float EffectiveNearBlackLiftRangeNitsCore(float nearBlackLiftRangeNits, float nearBlackLiftNits)
 {
     return max(nearBlackLiftRangeNits, max(nearBlackLiftNits * 2.0, 0.5));
@@ -1027,43 +1150,38 @@ void ComputePQFrameLUTEntryCore(int idx, float frameGain, bool buildFusedBoost, 
         : pqCode;
 }
 
-// 1024-entry scRGB luminance-to-boost-scale LUT (quadratic domain 0..1000 nits for dense near-black precision).
-// Matches ApplyHDRBrightnessBoost below the BT.2390 / ColorPreserve shoulder with zero per-pixel pow() calls.
-float ComputeScRGBScaleLUTEntryCore(
-    int idx,
+// Exact inline scRGB fast-path boost scale (below BT.2390 / ColorPreserve shoulder):
+// replaces the old 1024-entry scRGB LUT texture lookup with 3 exact ALU ops and zero quantization.
+float ComputeScRGBFastScaleCore(
+    float lumaNits,
     float frameGain,
     bool enableShadowProtection,
     float shadowProtectNits)
 {
-    float result = 1.0;
-    if (frameGain > 1.000001)
-    {
-        int safeIdx = clamp(idx, 0, 1023);
-        float t = float(safeIdx) * (1.0 / 1023.0);
-        float lumaNits = t * t * 1000.0;
-        if (lumaNits > 1e-6)
-        {
-            if (enableShadowProtection && shadowProtectNits > 0.0)
-            {
-                if (lumaNits > shadowProtectNits)
-                {
-                    float shadowMask = smoothstep(shadowProtectNits, shadowProtectNits * 4.0, lumaNits);
-                    result = lerp(1.0, frameGain, shadowMask);
-                }
-            }
-            else
-            {
-                result = frameGain;
-            }
-        }
-    }
+    float result = frameGain;
+    if (enableShadowProtection && shadowProtectNits > 0.0 && lumaNits < shadowProtectNits * 4.0)
+        result = lerp(1.0, frameGain, smoothstep(shadowProtectNits, shadowProtectNits * 4.0, lumaNits));
     return result;
 }
 
-float ComputeScRGBScaleLUTCoordCore(float lumaNits)
+// 0.000-nit-safe spatial Interleaved Gradient Noise (IGN) TPDF dither for 10-bit PQ shadows.
+// Eliminates shadow-ramp quantization steps (0.05-30 nits) under 2.5x boost while fading
+// cleanly to 0.0 above ~45 nits (PQ 0.44) so bright flats stay sparkle-free and pure
+// 0.000-nit QD-OLED black pixels, zero channels, and unmodified pixels stay strictly untouched.
+float3 ApplyPQ10BitTPDFDitherCore(float3 pqOut, float3 pqOrig, int2 pixelCoord)
 {
-    float t = sqrt(clamp(lumaNits, 0.0, 1000.0) * 0.001);
-    return (t * 1023.0 + 0.5) * (1.0 / 1024.0);
+    float maxOut = Max3(pqOut);
+    if (Max3(pqOrig) <= PQ_BLACK || maxOut <= PQ_BLACK || maxOut >= 0.44)
+        return pqOut;
+    if (Max3(abs(pqOut - pqOrig)) <= 1e-6)
+        return pqOut;
+    float shadowWeight = 1.0 - smoothstep(0.32, 0.44, maxOut);
+    float2 p = float2(pixelCoord);
+    float n1 = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+    float n2 = frac(52.9829189 * frac(dot(p + float2(17.0, 31.0), float2(0.06711056, 0.00583715))));
+    float tpdf = (n1 - n2) * (0.5 / 1023.0) * shadowWeight;
+    float3 nzMask = step(float3(PQ_BLACK + 1e-7, PQ_BLACK + 1e-7, PQ_BLACK + 1e-7), pqOut);
+    return saturate(pqOut + tpdf * nzMask);
 }
 
 // ITU-R BT.2100 ICtCp perceptual cone-response intensity I = 0.5 * (L' + M'):
@@ -1158,24 +1276,25 @@ float3 ApplyNeuralSharpenFromTapsCore(
     float delta = (casI - p4) * chromaKeep;
 
     float3 outColor = origColor;
-    [branch]
-    if (inputMode == APL_MODE_PQ)
+    float blackGuard = (delta > 0.0) ? saturate(p4 * 50.0) : 1.0;
+    appliedDeltaPQ = delta * blackGuard;
+    if (abs(appliedDeltaPQ) > 1e-6)
     {
-        // Shifting ICtCp I by delta with (Ct, Cp) invariant shifts (L', M', S') equally by delta
-        float3 blackGuard = float3(1.0, 1.0, 1.0);
-        if (delta > 0.0)
-            blackGuard = saturate(origColor * 32.0);
-        appliedDeltaPQ = (delta > 0.0) ? (delta * saturate(p4 * 32.0)) : delta;
-        outColor = saturate(origColor + delta * blackGuard);
-    }
-    else
-    {
-        float blackGuard = (delta > 0.0) ? saturate(p4 * 50.0) : 1.0;
-        appliedDeltaPQ = delta * blackGuard;
         float yOld = NeuralFastPQToLinear(p4);
         float yNew = NeuralFastPQToLinear(saturate(p4 + appliedDeltaPQ));
         float ratio = (yOld > 1e-7) ? clamp(yNew / yOld, 0.0, 4.0) : 1.0;
-        outColor = ScaleScRGBSubRec2020Safe(origColor, ratio);
+        [branch]
+        if (inputMode == APL_MODE_PQ)
+        {
+            // Scale linear Rec.2020 channels uniformly so HDR10 PQ sharpening preserves exact chromaticity
+            // (eliminates warm-orange/red PQ channel slope skew) while keeping 0.000-nit black strictly 0.000.
+            if (Max3(origColor) > PQ_BLACK && abs(ratio - 1.0) > 1e-6)
+                outColor = LinearToPQBT2100(saturate(PQToLinearBT2100(saturate(origColor)) * ratio));
+        }
+        else
+        {
+            outColor = ScaleScRGBSubRec2020Safe(origColor, ratio);
+        }
     }
     return outColor;
 }

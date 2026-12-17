@@ -444,7 +444,7 @@ uniform bool EnableColorPreserve <
     ui_category_closed = false;
     ui_label = "Protect Rich Colors in Highlights";
     UI_TOOLTIP("Holds back boost on deeply saturated colors near maximum brightness so reds, oranges, and blues stay vivid instead of washing out.")
-> = false;
+> = true;
 
 uniform float ColorPreservingBoostPercent <
     ui_category = "Main Brightness Boost";
@@ -1647,7 +1647,7 @@ float4 LoadCandidateBoostParams(int candidateIndex)
 // 4-tap Joint Bilateral Upsample from half-res base PQ layer (halo-free at full-res edges).
 float SampleHighlightBasePQ(int2 pixelCoord, float origPQ)
 {
-    float2 fh = float2(pixelCoord) * 0.5;
+    float2 fh = (float2(pixelCoord) - 0.5) * 0.5;
     float2 p0 = clamp(floor(fh), 0.0.xx, float2(APL_HL_WIDTH - 1, APL_HL_HEIGHT - 1));
     float2 f = saturate(fh - p0);
 
@@ -1870,14 +1870,20 @@ float3 ApplyHDRBrightnessBoost(
                             colorScale = lerp(1.0, colorScale, shadowMask);
                         }
 
+                        float3 boostedColorNits = linearColorNits * colorScale;
                         if (colorPreserveActive)
                         {
                             float outputChannelLimitNits = (BoostRollOff > 0.0) ? clamp(BoostRollOff, 1.0, 10000.0) : 10000.0;
-                            float maxHuePreservingScale = ComputeMaxHuePreservingScale(linearColorNits, outputChannelLimitNits);
-                            colorScale = SoftLimitBoostScale(colorScale, maxHuePreservingScale, COLOR_PRESERVING_BOOST_KNEE);
+                            boostedColorNits = ApplyHighlightColorPreserveRec2020Core(
+                                linearColorNits,
+                                colorScale,
+                                outputChannelLimitNits,
+                                max(APLReferenceWhiteNits, 1.0),
+                                COLOR_PRESERVING_BOOST_KNEE,
+                                ColorPreservingBoostPercent
+                            );
                         }
 
-                        float3 boostedColorNits = linearColorNits * colorScale;
                         result = LinearToPQBT2100(saturate(max(boostedColorNits, 0.0) / 10000.0));
                     }
                 }
@@ -1902,8 +1908,8 @@ float3 ApplyHDRBrightnessBoost(
                     }
                     if (useFastScrgb)
                     {
-                        float lutScale = tex2Dlod(SamplerPQFrameBoost, float4(ComputeScRGBScaleLUTCoordCore(originalLumaNits), 0.5, 0.0, 0.0)).r;
-                        result = ScaleScRGBSubRec2020Safe(linearColor, lutScale);
+                        float fastScale = ComputeScRGBFastScaleCore(originalLumaNits, boostParams.r, shadowProtectActive, ShadowProtectNits);
+                        result = ScaleScRGBSubRec2020Safe(linearColor, fastScale);
                         handledFast = true;
                     }
                 }
@@ -1922,13 +1928,28 @@ float3 ApplyHDRBrightnessBoost(
 
                     if (colorPreserveActive)
                     {
-                        float outputChannelLimit = ((BoostRollOff > 0.0) ? clamp(BoostRollOff, 1.0, 10000.0) : 10000.0) / refNits;
-                        float3 rec2020Color = ConvertScRGBRec709ToRec2020(linearColor);
-                        float maxHuePreservingScale = ComputeMaxHuePreservingScale(rec2020Color, outputChannelLimit);
-                        colorScale = SoftLimitBoostScale(colorScale, maxHuePreservingScale, COLOR_PRESERVING_BOOST_KNEE);
+                        float outputChannelLimitNits = (BoostRollOff > 0.0) ? clamp(BoostRollOff, 1.0, 10000.0) : 10000.0;
+                        float3 safeLin = SanitizeFiniteRGB(linearColor);
+                        float3 rec2020Nits = ConvertScRGBRec709ToRec2020(safeLin) * refNits;
+                        float3 pos2020 = max(rec2020Nits, float3(0.0, 0.0, 0.0));
+                        float3 neg2020 = min(rec2020Nits, float3(0.0, 0.0, 0.0));
+                        float3 protected2020 = ApplyHighlightColorPreserveRec2020Core(
+                            pos2020,
+                            colorScale,
+                            outputChannelLimitNits,
+                            max(APLReferenceWhiteNits, 1.0),
+                            COLOR_PRESERVING_BOOST_KNEE,
+                            ColorPreservingBoostPercent
+                        );
+                        float3 out709 = ConvertScRGBRec2020ToRec709((protected2020 + neg2020) / refNits);
+                        if (Min3(rec2020Nits) < -1e-5)
+                            out709 = max(out709, min(safeLin, float3(0.0, 0.0, 0.0)));
+                        result = out709;
                     }
-
-                    result = ScaleScRGBSubRec2020Safe(linearColor, colorScale);
+                    else
+                    {
+                        result = ScaleScRGBSubRec2020Safe(linearColor, colorScale);
+                    }
                 }
             }
         }
@@ -2780,7 +2801,7 @@ void APL_DecodePackedFullFrameSample(
     else
     {
         float refNits = max(SIGNAL_REFERENCE_NITS, 1.0);
-        sceneNits = max(GetLuma709(color) * refNits, 0.0);
+        sceneNits = GetSafeScRGBLuma709(color) * refNits;
         if (APLMetricMode != 0)
             sceneNits = APL_ApplyMetric(ConvertScRGBRec709ToRec2020(color) * refNits, sceneNits);
         if (needsMaxHistogram)
@@ -3274,7 +3295,7 @@ void RunNeuralSharpenMotionGroup(uint lane)
         if (gs_NSMotionMode == APL_MODE_PQ)
             curr = GetLuma2020(saturate(sampleRGB));
         else
-            curr = NeuralFastLinearToPQ(max(GetLuma709(sampleRGB), 0.0) * (max(SIGNAL_REFERENCE_NITS, 1.0) * 0.0001));
+            curr = NeuralFastLinearToPQ(GetSafeScRGBLuma709(sampleRGB) * (max(SIGNAL_REFERENCE_NITS, 1.0) * 0.0001));
         prev = tex2Dfetch(StorageNeuralMotionPrev, int2(gtid));
         tex2Dstore(StorageNeuralMotionPrev, int2(gtid), curr);
     }
@@ -3794,18 +3815,6 @@ void CS_EvaluateSolveAndSmoothAPLFullFrameHistogram(uint3 groupID : SV_GroupID, 
             tex2Dstore(StoragePQFrameBoost, int2(idx, 0), boostedPQ);
         }
     }
-    else if (effMode == APL_MODE_SCRGB)
-    {
-        float frameGain = max(APL_FrameLutGain, 0.0);
-        bool shadowProt = EnableShadowProtection && (ShadowProtectNits > 0.0);
-        [unroll]
-        for (int k = 0; k < 4; ++k)
-        {
-            int idx = localIndex + k * 256;
-            float scaleVal = ComputeScRGBScaleLUTEntryCore(idx, frameGain, shadowProt, ShadowProtectNits);
-            tex2Dstore(StoragePQFrameBoost, int2(idx, 0), scaleVal);
-        }
-    }
 }
 
 #undef APL_REDUCE_EVAL_STAGE
@@ -3837,15 +3846,38 @@ float3 DrawStatsOverlay(float2 texcoord, float3 sceneColor, float rawInputAPL, f
 // Pass 5: half-resolution fused PQ extract + separable groupshared bilateral filter for highlight detail recovery.
 // (APL_HL_HALO and ComputeHighlightDetailSourceKneePQ live in shared core.)
 #if !STRIP_HIGHLIGHT_PASSES
-float HL_ExtractPQAt(int hx, int hy, bool isPQ)
+float HL_SampleFullResNits(int2 pFull, bool isPQ, float refNits)
+{
+    float3 color = SanitizeFiniteRGB(tex2Dfetch(ReShade::BackBuffer, pFull).rgb);
+    return isPQ
+        ? max(GetLuma2020(PQFrameLUT_ToNits(color)), 0.0)
+        : (GetSafeScRGBLuma709(color) * refNits);
+}
+
+float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
 {
     int2 pHalf = clamp(int2(hx, hy), int2(0, 0), int2(APL_HL_WIDTH - 1, APL_HL_HEIGHT - 1));
-    int2 pFull = min(pHalf * 2, int2(BUFFER_WIDTH - 1, BUFFER_HEIGHT - 1));
-    float3 color = SanitizeFiniteRGB(tex2Dfetch(ReShade::BackBuffer, pFull).rgb);
-    float sceneNits = isPQ
-        ? max(GetLuma2020(PQFrameLUT_ToNits(color)), 0.0)
-        : max(GetLuma709(color) * max(SIGNAL_REFERENCE_NITS, 1.0), 0.0);
-    return NitsToPQ(sceneNits);
+    int2 maxP = int2(BUFFER_WIDTH - 1, BUFFER_HEIGHT - 1);
+    int2 p00 = min(pHalf * 2,                  maxP);
+    int2 p10 = min(pHalf * 2 + int2(1, 0),     maxP);
+    int2 p01 = min(pHalf * 2 + int2(0, 1),     maxP);
+    int2 p11 = min(pHalf * 2 + int2(1, 1),     maxP);
+    float n00 = HL_SampleFullResNits(p00, isPQ, refNits);
+    float n10 = HL_SampleFullResNits(p10, isPQ, refNits);
+    float n01 = HL_SampleFullResNits(p01, isPQ, refNits);
+    float n11 = HL_SampleFullResNits(p11, isPQ, refNits);
+    // Edge-preserving 2x2 pre-filter: averages smooth/textured 2x2 quads to eliminate sub-pixel shimmer,
+    // while keeping crisp p00 across sharp step edges (> sigmaR in PQ) to prevent mixed-edge halos.
+    float nMin = min(min(n00, n10), min(n01, n11));
+    float nMax = max(max(n00, n10), max(n01, n11));
+    float qSpan = NeuralFastLinearToPQ(nMax * 0.0001) - NeuralFastLinearToPQ(nMin * 0.0001);
+    return (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * (n00 + n10 + n01 + n11)) : n00;
+}
+
+float HL_ExtractPQAt(int hx, int hy, bool isPQ)
+{
+    float sceneNits = HL_Sample2x2BoxNits(hx, hy, isPQ, max(SIGNAL_REFERENCE_NITS, 1.0));
+    return (sceneNits > 0.0) ? NeuralFastLinearToPQ(sceneNits * 0.0001) : 0.0;
 }
 
 groupshared float HL_TileRow[128 + APL_HL_HALO * 2];
@@ -3900,20 +3932,12 @@ void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_
         float cpq = 0.0;
         if (hy < APL_HL_HEIGHT && APL_HL_WIDTH > 0)
         {
-            int2 pFull = min(int2(int(clampedHx), hy) * 2, int2(BUFFER_WIDTH - 1, BUFFER_HEIGHT - 1));
-            float3 col = SanitizeFiniteRGB(tex2Dfetch(ReShade::BackBuffer, pFull).rgb);
-            float sceneNits = isPQ
-                ? max(GetLuma2020(PQFrameLUT_ToNits(col)), 0.0)
-                : max(GetLuma709(col) * refNits, 0.0);
-            if (sceneNits >= linThresh)
+            float sceneNits = HL_Sample2x2BoxNits(int(clampedHx), hy, isPQ, refNits);
+            if (sceneNits > 0.0)
             {
-                cpq = NitsToPQ(sceneNits);
-                if (hx < APL_HL_WIDTH && cpq >= hThresh)
+                cpq = NeuralFastLinearToPQ(sceneNits * 0.0001);
+                if (sceneNits >= linThresh && hx < APL_HL_WIDTH && cpq >= hThresh)
                     hasBright = true;
-            }
-            else if (sceneNits > 0.0)
-            {
-                cpq = NitsToPQ(sceneNits);
             }
         }
         centerPQ[r0] = cpq;
@@ -4193,8 +4217,9 @@ void VS_MainPass(
     }
 
     float outputChannelLimitNits = (BoostRollOff > 0.0) ? clamp(BoostRollOff, 1.0, 10000.0) : 10000.0;
+    float cpCeilingNits = min(outputChannelLimitNits, max(APLReferenceWhiteNits, 1.0));
     float cpMaxNits = IsColorPreserveEnabled()
-        ? ComputeColorPreserveIdentityMaxNitsCore(boostParams.r, outputChannelLimitNits, COLOR_PRESERVING_BOOST_KNEE)
+        ? ComputeColorPreserveIdentityMaxNitsCore(boostParams.r, cpCeilingNits, COLOR_PRESERVING_BOOST_KNEE)
         : 10000.0;
     float fastMaxNits = min(sourceKneeNits, cpMaxNits);
     float safeFastMaxNits = (fastMaxNits < 9999.0) ? (fastMaxNits * 0.999) : 10000.0;
@@ -4348,6 +4373,12 @@ float4 RunMainPass(
                     if (Max3(chkNits) > clipLimit)
                         finalColor = float3(300.0, 0.0, 300.0) / max(SIGNAL_REFERENCE_NITS, 1.0);
                 }
+            }
+
+            if (inputMode == APL_MODE_PQ)
+            {
+                int2 ditherCoord = clamp(int2(vpos.xy), int2(0, 0), int2(BUFFER_WIDTH - 1, BUFFER_HEIGHT - 1));
+                finalColor = ApplyPQ10BitTPDFDitherCore(saturate(SanitizeFiniteRGB(finalColor)), origColor, ditherCoord);
             }
         }
 

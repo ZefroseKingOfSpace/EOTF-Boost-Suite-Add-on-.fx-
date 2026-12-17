@@ -178,26 +178,41 @@ void CS_BloomUpsample(uint3 tid : SV_DispatchThreadID)
 #endif // GLARE_STAGE_UP
 
 // ----------------------------------------------------------------------------
-// 4. CS_Composite
+// 4. CS_Composite / CS_CompositeInPlace (D3D12 Typed UAV Load/Store, 0 copy)
 // ----------------------------------------------------------------------------
-#ifdef GLARE_STAGE_COMP
+#if defined(GLARE_STAGE_COMP) || defined(GLARE_STAGE_COMP_INPLACE)
+#ifdef GLARE_STAGE_COMP_INPLACE
+Texture2D<float4> tBloom     : register(t0);
+Texture2D<float4> tWideBloom : register(t1);
+#else
 Texture2D<float4> tSrc       : register(t0);
 Texture2D<float4> tBloom     : register(t1);
 Texture2D<float4> tWideBloom : register(t2);
+#endif
 RWTexture2D<float4> uOut     : register(u0);
 
 [numthreads(8, 8, 1)]
+#ifdef GLARE_STAGE_COMP_INPLACE
+void CS_CompositeInPlace(uint3 tid : SV_DispatchThreadID)
+#else
 void CS_Composite(uint3 tid : SV_DispatchThreadID)
+#endif
 {
     if (tid.x >= DstWidth || tid.y >= DstHeight)
         return;
 
+#ifdef GLARE_STAGE_COMP_INPLACE
+    float4 raw = WuWa_ClampFP16Output(uOut[tid.xy]);
+#else
     float4 raw = WuWa_ClampFP16Output(tSrc.Load(int3(tid.xy, 0)));
+#endif
     if (ColorSpaceMode == 1 || ColorSpaceMode == 3)
         raw.rgb = saturate(raw.rgb);
     if (BloomIntensity <= 0.0001 && VFXEmissiveBleed <= 0.0001)
     {
+#ifndef GLARE_STAGE_COMP_INPLACE
         uOut[tid.xy] = raw;
+#endif
         return;
     }
 
@@ -214,4 +229,4 @@ void CS_Composite(uint3 tid : SV_DispatchThreadID)
         PeakNits, PaperWhiteNits, UINits, SwapChainGamma,
         PeakShoulderStart, BloomIntensity, BloomSaturation, VFXEmissiveBleed));
 }
-#endif // GLARE_STAGE_COMP
+#endif // GLARE_STAGE_COMP || GLARE_STAGE_COMP_INPLACE

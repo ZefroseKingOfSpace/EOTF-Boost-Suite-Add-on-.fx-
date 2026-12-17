@@ -1,7 +1,7 @@
 // ============================================================================
 // GlareBloom.fx — Standalone 5-Mip HDR Ocular Glare Bloom for ReShade 6.x
-// GENERATED FILE — Do not edit directly; edit shaders/src/GlareBloom.template.fx
-// or shared/wuwa_glare_core.hlsli, then run build.bat.
+// GENERATED FILE — Do not edit directly; edit shader/src/GlareBloom.template.fx
+// or addon/src/wuwa_glare_core.hlsli, then run addon\build.bat.
 // Zero external #include dependencies (self-contained).
 // Math/technical notes:
 //   - 5-mip pyramid (1/2..1/32) using 4-tap Karis extract + 13-tap Jimenez
