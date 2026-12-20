@@ -6,8 +6,8 @@
 #   - Compiles signed SM6.0 DXIL & SM5.0 DXBC headers via Windows SDK dxc.exe / fxc.exe:
 #       1) addons\wuwa_glarebloom\bloom_combine_dxil.hpp (8 ps_6_0 variants)
 #       2) addons\wuwa_glarebloom\wuwa_glare_dxil.hpp    (5 cs_6_0 stages)
-#       3) addons\wuwa_glarebloom\fo32u2p_eotf_dxil.hpp  (8 cs_6_0 stages)
-#       4) addons\fo32u2p_prefg_experimental\generated_shaders.hpp (8 cs_6_0 DXIL + 7 cs_5_0 DXBC)
+#       3) addons\wuwa_glarebloom\fo32u2p_eotf_dxil.hpp  (9 cs_6_0 stages)
+#       4) addons\fo32u2p_prefg_experimental\generated_shaders.hpp (9 cs_6_0 DXIL + 8 cs_5_0 DXBC)
 #   - With -Check: verifies UTF-8 no BOM, pure LF, 0 #includes, and zero drift.
 # ============================================================================
 
@@ -263,10 +263,11 @@ try {
         @('STAGE_HL_V',         'CS_HL_BilateralV',             'kHlV',         $true),
         @('STAGE_MAIN',         'CS_MainBoost',                 'kMain',        $true),
         @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',          'kMainInPlace', $false),
-        @('STAGE_INV_SHOT',     'CS_InverseBoostForScreenshot', 'kInvShot',     $true)
+        @('STAGE_INV_SHOT',     'CS_InverseBoostForScreenshot', 'kInvShot',     $true),
+        @('STAGE_HUD_APL',      'CS_MeasureHudAplDelta',        'kHudApl',      $true)
     )
 
-    $sbEotfWuWa = [System.Text.StringBuilder]::new(1100000)
+    $sbEotfWuWa = [System.Text.StringBuilder]::new(1200000)
     $null = $sbEotfWuWa.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace fo32_eotf_dxil {`n`n")
 
     $sbEotfExp = [System.Text.StringBuilder]::new(1800000)

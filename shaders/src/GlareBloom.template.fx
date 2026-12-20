@@ -26,35 +26,27 @@ uniform int ColorSpaceMode <
     ui_category = "Display & HDR Setup";
     ui_label = "HDR Signal Format";
     ui_type = "combo";
-    ui_items = "Automatic (Detect from ReShade)\0HDR10\0Windows Linear HDR\0Standard Display (SDR)\0Before Game HUD (RenoDX Pre-UI)\0";
+    ui_items = "Automatic (Detect from ReShade)\0HDR10\0Windows Linear HDR\0Standard Display (SDR)\0Before Game HUD (Pre-UI Buffer)\0";
     ui_tooltip = "Automatic picks up your display mode from ReShade.\n"
                  "Choose 'HDR10' if this effect runs after the game HUD.\n"
-                 "Choose 'Before Game HUD (RenoDX Pre-UI)' if you inject it before the HUD with Shader Toggler.";
+                 "Choose 'Before Game HUD (Pre-UI Buffer)' only if you inject it before the HUD with Shader Toggler.";
 > = 0;
 
 uniform float PeakNits <
     ui_category = "Display & HDR Setup";
-    ui_label = "Peak Brightness (Nits)";
+    ui_label = "Peak Brightness Limit (Nits)";
     ui_type = "slider";
     ui_min = 200.0; ui_max = 4000.0; ui_step = 10.0;
-    ui_tooltip = "Your monitor or RenoDX maximum brightness in nits (default: 1080).";
-> = 1080.0;
+    ui_tooltip = "Your display or HDR tone-mapper peak brightness limit in nits (default: 1000).";
+> = 1000.0;
 
 uniform float PaperWhiteNits <
     ui_category = "Display & HDR Setup";
     ui_label = "Game Brightness / Paper White (Nits)";
     ui_type = "slider";
     ui_min = 80.0; ui_max = 1000.0; ui_step = 1.0;
-    ui_tooltip = "Match your RenoDX Game Brightness setting (default: 406 nits).";
-> = 406.0;
-
-uniform float UINits <
-    ui_category = "Display & HDR Setup";
-    ui_label = "Menus & HUD Brightness (Nits)";
-    ui_type = "slider";
-    ui_min = 48.0; ui_max = 1000.0; ui_step = 5.0;
-    ui_tooltip = "Match your RenoDX UI Brightness setting (default: 500 nits).";
-> = 500.0;
+    ui_tooltip = "Your diffuse HDR game brightness / paper white in nits (default: 203 nits, standard HDR reference white).";
+> = 203.0;
 
 uniform float BloomIntensity <
     ui_category = "Eye-Glare & Glow";
@@ -111,7 +103,7 @@ uniform float ManualThresholdNits <
     ui_type = "slider";
     ui_min = 50.0; ui_max = 2000.0; ui_step = 5.0;
     ui_tooltip = "Minimum brightness (in nits) a pixel needs before it starts glowing when Match Glow Cutoff is turned off.";
-> = 345.0;
+> = 173.0;
 
 uniform float SoftKnee <
     ui_category = "Advanced Glow Controls";
@@ -158,12 +150,23 @@ uniform bool ProtectUIFromBloom <
     ui_tooltip = "Reduces glow on bright HUD icons near screen edges when running after the game HUD. Automatically skipped in Before Game HUD mode.";
 > = true;
 
+uniform float UINits <
+    ui_category = "Advanced Signal & HUD Options";
+    ui_category_closed = true;
+    ui_label = "Pre-UI Calibration Scale (Nits)";
+    ui_type = "slider";
+    ui_min = 48.0; ui_max = 1000.0; ui_step = 1.0;
+    ui_tooltip = "Calibration reference only (does NOT change your HUD brightness).\n"
+                 "Used to decode Before Game HUD buffers and tune screen-edge HUD glow protection (default: 203 nits).";
+> = 203.0;
+
 uniform int PreUIGamma <
     ui_category = "Advanced Signal & HUD Options";
+    ui_category_closed = true;
     ui_label = "Before-HUD Brightness Curve";
     ui_type = "combo";
-    ui_items = "sRGB\0Gamma 2.2 (RenoDX Default)\0Gamma 2.4\0";
-    ui_tooltip = "Match your RenoDX Gamma setting (usually Gamma 2.2) when HDR Signal Format is set to Before Game HUD.";
+    ui_items = "sRGB\0Gamma 2.2 (Standard)\0Gamma 2.4\0";
+    ui_tooltip = "Gamma curve used to decode the Before Game HUD buffer when HDR Signal Format is set to Before Game HUD.";
 > = 1;
 
 // ============================================================================
@@ -402,7 +405,7 @@ float4 PS_Composite(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
 technique GlareBloom <
     ui_label = "HDR Ocular Glare Bloom (.fx)";
-    ui_tooltip = "Game-agnostic 5-mip HDR ocular glare bloom (HDR10, scRGB, SDR, or optional RenoDX Pre-UI).\nPlace BEFORE EOTF_Boost_FO32U2P_F06_v3 in your ReShade load order.";
+    ui_tooltip = "Game-agnostic 5-mip HDR ocular glare bloom (HDR10, scRGB, SDR, or optional Pre-UI via Shader Toggler).\nPlace BEFORE EOTF_Boost_FO32U2P_F06_v3 in your ReShade load order.";
 >
 {
     pass BloomExtract { VertexShader = VS_PostProcess; PixelShader = PS_BloomExtract; RenderTarget = texBloomDown0; }

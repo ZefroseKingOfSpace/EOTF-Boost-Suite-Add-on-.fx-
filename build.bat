@@ -100,7 +100,7 @@ if not exist "output" mkdir "output"
 del /q "output\.tmp_addon_glare.obj" "output\.tmp_WuWa_GlareBloom.*" 2>nul
 
 echo [4/6] Compiling output\WuWa_GlareBloom.addon64 ^(WUWA_INCLUDE_EOTF=0^)...
-cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /utf-8 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DIMGUI_DISABLE_OBSOLETE_FUNCTIONS /DImTextureID=ImU64 /DWUWA_INCLUDE_EOTF=0 ^
     /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\wuwa_glarebloom" /I"shared" ^
     "addons\wuwa_glarebloom\addon_main.cpp" ^
@@ -127,7 +127,7 @@ REM 5. Compile WuWa_GlareBloom_EOTF.addon64 (WUWA_INCLUDE_EOTF=1)
 del /q "output\.tmp_addon_eotf.obj" "output\.tmp_WuWa_GlareBloom_EOTF.*" 2>nul
 
 echo [5/6] Compiling output\WuWa_GlareBloom_EOTF.addon64 ^(WUWA_INCLUDE_EOTF=1^)...
-cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /utf-8 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DIMGUI_DISABLE_OBSOLETE_FUNCTIONS /DImTextureID=ImU64 /DWUWA_INCLUDE_EOTF=1 ^
     /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\wuwa_glarebloom" /I"shared" ^
     "addons\wuwa_glarebloom\addon_main.cpp" ^
@@ -154,7 +154,7 @@ REM 6. Compile FO32U2P_EOTF_PreFG.addon64 (Experimental Standalone Universal)
 del /q "output\.tmp_addon_prefg.obj" "output\.tmp_FO32U2P_EOTF_PreFG.*" 2>nul
 
 echo [6/6] Compiling output\FO32U2P_EOTF_PreFG.addon64 ^(Experimental Standalone^)...
-cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
+cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /utf-8 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DIMGUI_DISABLE_OBSOLETE_FUNCTIONS /DImTextureID=ImU64 ^
     /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\fo32u2p_prefg_experimental" /I"shared" ^
     "addons\fo32u2p_prefg_experimental\addon_main.cpp" ^

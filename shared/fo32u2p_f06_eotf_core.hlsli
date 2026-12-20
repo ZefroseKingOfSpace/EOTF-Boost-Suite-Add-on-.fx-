@@ -7,13 +7,91 @@
 //   - Zero vector ternaries, unsigned bit-shift operands, zero PII.
 // ============================================================================
 
-// FO32U2P (Firmware F06) default UI targets and slider bounds.
+// ============================================================================
+// MONITOR PROFILE BLOCK (Single Place to Edit for Other OLED Displays)
+// ============================================================================
+// Tuned for Gigabyte AORUS FO32U2P (Peak 1000, Firmware F06).
+// To adapt this shader/add-on to another OLED panel, update only this block
+// (plus matching C++ defaults at the top of fo32u2p_eotf_runtime.hpp).
 #define MONITOR_DEFAULT_REF_WHITE_NITS  1000.0
-#define MONITOR_REF_WHITE_SLIDER_MAX    1500.0
-#define MONITOR_DEFAULT_ROLLOFF_NITS    1080.0
-#define MONITOR_ROLLOFF_SLIDER_MAX      1500.0
+#define MONITOR_REF_WHITE_SLIDER_MAX    4000.0
+#define MONITOR_DEFAULT_ROLLOFF_NITS    1000.0
+#define MONITOR_ROLLOFF_SLIDER_MAX      4000.0
 #define MONITOR_DEFAULT_FREEZE_APL      0.0
-#define MONITOR_DEFAULT_GRAPH_AXIS_NITS 1080.0
+#define MONITOR_DEFAULT_GRAPH_AXIS_NITS 1000.0
+
+// Default per-APL strength profile (3%..100% screen brightness).
+#define MONITOR_DEFAULT_PER_APL_03      0.40
+#define MONITOR_DEFAULT_PER_APL_05      0.80
+#define MONITOR_DEFAULT_PER_APL_07      0.90
+#define MONITOR_DEFAULT_PER_APL_10      0.80
+#define MONITOR_DEFAULT_PER_APL_14      0.65
+#define MONITOR_DEFAULT_PER_APL_18      0.54
+#define MONITOR_DEFAULT_PER_APL_22      0.50
+#define MONITOR_DEFAULT_PER_APL_25      0.50
+#define MONITOR_DEFAULT_PER_APL_35      0.50
+#define MONITOR_DEFAULT_PER_APL_50      0.50
+#define MONITOR_DEFAULT_PER_APL_75      0.50
+#define MONITOR_DEFAULT_PER_APL_100     0.50
+
+// Dense 20-point 1D APL compensation table (3%..100% APL) for FO32U2P (F06) Peak 1000.
+static const int COMP_APL_COUNT = 20;
+
+static const float COMP_APL_POINTS[COMP_APL_COUNT] =
+{
+    3.000000,
+    5.000000,
+    7.000000,
+    10.000000,
+    12.000000,
+    14.000000,
+    16.000000,
+    18.000000,
+    20.000000,
+    22.000000,
+    25.000000,
+    30.000000,
+    35.000000,
+    40.000000,
+    50.000000,
+    60.000000,
+    70.000000,
+    80.000000,
+    90.000000,
+    100.000000
+};
+
+static const float COMP_APL_1D[COMP_APL_COUNT] =
+{
+    1.000000, //   3% anchor
+    1.357455, //   5% anchor
+    1.685938, //   7% anchor
+    2.178649, //  10% anchor
+    2.343376, //  12% (monotone PCHIP fit)
+    2.457069, //  14% anchor
+    2.542217, //  16% (monotone PCHIP fit)
+    2.606690, //  18% anchor
+    2.655786, //  20% (monotone PCHIP fit)
+    2.696116, //  22% anchor
+    2.747253, //  25% anchor
+    2.857639, //  30% (monotone PCHIP fit)
+    2.972496, //  35% anchor
+    3.074206, //  40% (monotone PCHIP fit)
+    3.257329, //  50% anchor
+    3.417829, //  60% (monotone PCHIP extension -> 100% full-field)
+    3.569716, //  70% (monotone PCHIP extension -> 100% full-field)
+    3.709656, //  80% (monotone PCHIP extension -> 100% full-field)
+    3.834313, //  90% (monotone PCHIP extension -> 100% full-field)
+    3.940351  // 100% full-field anchor
+};
+
+// 12-point per-APL boost strength axis covering 3% through 100%.
+static const int PER_APL_STRENGTH_COUNT = 12;
+static const float PER_APL_STRENGTH_POINTS[PER_APL_STRENGTH_COUNT] =
+{
+    3.000000, 5.000000, 7.000000, 10.000000, 14.000000, 18.000000, 22.000000, 25.000000, 35.000000, 50.000000, 75.000000, 100.000000
+};
+// ============================================================================
 
 // Histogram layout constants (32x32 tiles per 16x16 thread group).
 #define APL_FFH_TILE_SIZE             32
@@ -44,73 +122,105 @@ static const float NEURAL_SHARPEN_MOTION_SENSITIVITY = 1.0;
 static const float NEURAL_SHARPEN_MOTION_DECAY_MS    = 140.0;
 
 // Color space / input modes.
-static const int APL_MODE_SCRGB   = 0;
-static const int APL_MODE_PQ      = 1;
-static const int APL_MODE_SDR     = 2;
-static const int APL_MODE_UNKNOWN = 3;
+static const int APL_MODE_SCRGB        = 0;
+static const int APL_MODE_PQ           = 1;
+static const int APL_MODE_SDR          = 2;
+static const int APL_MODE_UNKNOWN      = 3;
+static const int APL_MODE_RENODX_PREUI = 4; // RenoDX Post-Tonemap Pre-UI signed BT.709 FP16 (gamma-encoded relative to UINits)
+
+bool IsHdrInputModeCore(int mode)
+{
+    return (mode == APL_MODE_SCRGB) || (mode == APL_MODE_PQ) || (mode == APL_MODE_RENODX_PREUI);
+}
+
+float PreUISignedPow1Core(float v, float expVal)
+{
+    float res = 0.0;
+    float av = abs(v);
+    if (av > 1e-12)
+    {
+        float p = pow(av, expVal);
+        res = (v < 0.0) ? -p : p;
+    }
+    return res;
+}
+
+float PreUISRGBDecode1Core(float c)
+{
+    float ac = abs(c);
+    float lin = (ac <= 0.04045) ? (ac / 12.92) : pow((ac + 0.055) / 1.055, 2.4);
+    return (c < 0.0) ? -lin : lin;
+}
+
+float PreUISRGBEncode1Core(float c)
+{
+    float ac = abs(c);
+    float enc = (ac <= 0.0031308) ? (ac * 12.92) : (1.055 * pow(max(ac, 1e-7), 1.0 / 2.4) - 0.055);
+    return (c < 0.0) ? -enc : enc;
+}
+
+// Convert RenoDX Pre-UI FP16 buffer (signed BT.709 gamma-encoded relative to PreUIWhiteNits)
+// to linear scRGB BT.709 (1.0 = 80 nits) with 0.000-nit pure-black preservation.
+float3 PreUIToScRGB709Core(float3 raw, float uiWhiteNits, int preUIGamma)
+{
+    float scale = max(uiWhiteNits, 48.0) * (1.0 / 80.0);
+    float3 lin = float3(0.0, 0.0, 0.0);
+    if (preUIGamma == 1)
+    {
+        lin = float3(
+            PreUISignedPow1Core(raw.r, 2.2),
+            PreUISignedPow1Core(raw.g, 2.2),
+            PreUISignedPow1Core(raw.b, 2.2));
+    }
+    else if (preUIGamma == 2)
+    {
+        lin = float3(
+            PreUISignedPow1Core(raw.r, 2.4),
+            PreUISignedPow1Core(raw.g, 2.4),
+            PreUISignedPow1Core(raw.b, 2.4));
+    }
+    else
+    {
+        lin = float3(
+            PreUISRGBDecode1Core(raw.r),
+            PreUISRGBDecode1Core(raw.g),
+            PreUISRGBDecode1Core(raw.b));
+    }
+    return lin * scale;
+}
+
+// Inverse of PreUIToScRGB709Core: linear scRGB BT.709 (1.0 = 80 nits) -> RenoDX Pre-UI FP16 buffer.
+float3 ScRGB709ToPreUICore(float3 linScRGB, float uiWhiteNits, int preUIGamma)
+{
+    float invScale = 80.0 / max(uiWhiteNits, 48.0);
+    float3 u = linScRGB * invScale;
+    float3 enc = float3(0.0, 0.0, 0.0);
+    if (preUIGamma == 1)
+    {
+        enc = float3(
+            PreUISignedPow1Core(u.r, 1.0 / 2.2),
+            PreUISignedPow1Core(u.g, 1.0 / 2.2),
+            PreUISignedPow1Core(u.b, 1.0 / 2.2));
+    }
+    else if (preUIGamma == 2)
+    {
+        enc = float3(
+            PreUISignedPow1Core(u.r, 1.0 / 2.4),
+            PreUISignedPow1Core(u.g, 1.0 / 2.4),
+            PreUISignedPow1Core(u.b, 1.0 / 2.4));
+    }
+    else
+    {
+        enc = float3(
+            PreUISRGBEncode1Core(u.r),
+            PreUISRGBEncode1Core(u.g),
+            PreUISRGBEncode1Core(u.b));
+    }
+    return enc;
+}
 
 static const float PQ_BLACK = 7.309559025783966e-07;
 static const float LOW_APL_LIFT_HOLD_RATIO = 0.33;
-
-// Dense 20-point 1D APL compensation table calibrated to FO32U2P (F06) RTINGS TB 2.1.2 Peak 1000.
-static const int COMP_APL_COUNT = 20;
-
-static const float COMP_APL_POINTS[COMP_APL_COUNT] =
-{
-    3.000000,
-    5.000000,
-    7.000000,
-    10.000000,
-    12.000000,
-    14.000000,
-    16.000000,
-    18.000000,
-    20.000000,
-    22.000000,
-    25.000000,
-    30.000000,
-    35.000000,
-    40.000000,
-    50.000000,
-    60.000000,
-    70.000000,
-    80.000000,
-    90.000000,
-    100.000000
-};
-
-// Anchors preserved bit-exactly at 3, 5, 7, 10, 14, 18, 22, 25, 35, 50% APL from FO32U2P F06 RTINGS Peak 1000;
-// intermediate values and 60-90% extension via monotone cubic Hermite (PCHIP) landing on 100% full-field (1000.932 / 254.021 = 3.940351x).
-static const float COMP_APL_1D[COMP_APL_COUNT] =
-{
-    1.000000, //   3% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    1.357455, //   5% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    1.685938, //   7% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    2.178649, //  10% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    2.343376, //  12% (PCHIP fit)
-    2.457069, //  14% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    2.542217, //  16% (PCHIP fit)
-    2.606690, //  18% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    2.655786, //  20% (PCHIP fit)
-    2.696116, //  22% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    2.747253, //  25% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    2.857639, //  30% (PCHIP fit)
-    2.972496, //  35% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    3.074206, //  40% (PCHIP fit)
-    3.257329, //  50% (FO32U2P F06 RTINGS Peak 1000 anchor)
-    3.417829, //  60% (PCHIP extension -> 100% full-field)
-    3.569716, //  70% (PCHIP extension -> 100% full-field)
-    3.709656, //  80% (PCHIP extension -> 100% full-field)
-    3.834313, //  90% (PCHIP extension -> 100% full-field)
-    3.940351  // 100% (1000.932 / 254.021 RTINGS TB 2.1.2 full-field)
-};
-
-// 12-point per-APL boost strength axis covering 3% through 100%.
-static const int PER_APL_STRENGTH_COUNT = 12;
-static const float PER_APL_STRENGTH_POINTS[PER_APL_STRENGTH_COUNT] =
-{
-    3.000000, 5.000000, 7.000000, 10.000000, 14.000000, 18.000000, 22.000000, 25.000000, 35.000000, 50.000000, 75.000000, 100.000000
-};
 
 float GetLuma709(float3 color)
 {
@@ -427,6 +537,7 @@ bool DetectHardSceneCutCore(
     float prevLogGain,
     float freshRawAPL,
     float prevRawAPL,
+    float masterCutScale,
     bool hasHistory,
     bool hasFreshSample)
 {
@@ -435,7 +546,8 @@ bool DetectHardSceneCutCore(
     {
         float dGain = abs(freshLogGain - prevLogGain);
         float dApl  = abs(freshRawAPL - prevRawAPL);
-        cut = (dGain >= B7_SCENECUT_LOGGAIN_THRESH) && (dApl >= B7_SCENECUT_RAWAPL_THRESH);
+        float gainThresh = B7_SCENECUT_LOGGAIN_THRESH * max(masterCutScale, 1.0);
+        cut = (dGain >= gainThresh) && (dApl >= B7_SCENECUT_RAWAPL_THRESH);
     }
     return cut;
 }
@@ -450,13 +562,14 @@ float ComputeCriticallyDampedAlphaBetaGainCore(
     float transitionSpeed,
     float transitionFallScale,
     float elapsedMs,
+    float masterCutScale,
     bool hasHistory,
     bool hasFreshSample,
     out float outNewVel,
     out bool outCutDetected)
 {
     outCutDetected = DetectHardSceneCutCore(
-        freshLogGain, prevLogGain, freshRawAPL, prevRawAPL, hasHistory, hasFreshSample);
+        freshLogGain, prevLogGain, freshRawAPL, prevRawAPL, masterCutScale, hasHistory, hasFreshSample);
 
     float smoothedLogGain = targetLogGain;
     outNewVel = 0.0;
@@ -528,6 +641,50 @@ float ComputeLowAPLLiftLog2Core(float currentAPL, float lowAPLLift, float lowAPL
     return result;
 }
 
+// Bounded <= 1.0 physical equilibrium strength so closed-loop APL feedback never exceeds slope 1.0
+// (eliminates positive-feedback light-switch cliff jumps when Master or Per-APL sliders exceed 1.0).
+float ComputeStableClosedLoopStrengthCore(
+    float currentAPL,
+    float maxMasterStrength,
+    bool enablePerAPL,
+    float4 s03_10,
+    float4 s14_25,
+    float4 s35_100)
+{
+    float loopMaster = clamp(maxMasterStrength, 0.0, 1.0);
+    float curveStrength = 1.0;
+    if (enablePerAPL)
+    {
+        float aplPct = saturate(currentAPL) * 100.0;
+        curveStrength = clamp(
+            LookupPerAPLBoostStrengthCore(aplPct, 1.0, true, s03_10, s14_25, s35_100),
+            0.0, 1.0);
+    }
+    return curveStrength * loopMaster;
+}
+
+float ComputeStableClosedLoopLogGainCore(
+    float currentAPL,
+    float freezeAPLPct,
+    float maxMasterStrength,
+    bool enablePerAPL,
+    float4 s03_10,
+    float4 s14_25,
+    float4 s35_100,
+    float lowAPLLift,
+    float lowAPLLiftCutoffPercent)
+{
+    float aplPct = saturate(currentAPL) * 100.0;
+    float measuredComp = max(LookupMeasuredComp1DCore(aplPct, freezeAPLPct), 1.0);
+    float loopStrength = ComputeStableClosedLoopStrengthCore(
+        currentAPL, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100);
+    return log2(measuredComp) * loopStrength + ComputeLowAPLLiftLog2Core(currentAPL, lowAPLLift, lowAPLLiftCutoffPercent);
+}
+
+// Smooth, bifurcation-free final boost gain:
+//   - At strength <= loopStrength (including default Master = 1.0), bit-identical to log2(measuredComp) * strength.
+//   - Above 1.0 (e.g. Master = 1.0..2.0 or Per-APL > 1.0), scales added boost linearly on top of the
+//     stable physical equilibrium gain so brightness glides smoothly without squaring or cliff snaps.
 float ComputeSceneLogGainFromAPLCore(
     float currentAPL,
     float freezeAPLPct,
@@ -541,8 +698,19 @@ float ComputeSceneLogGainFromAPLCore(
 {
     float aplPct = saturate(currentAPL) * 100.0;
     float measuredComp = max(LookupMeasuredComp1DCore(aplPct, freezeAPLPct), 1.0);
-    float strength = ComputeSceneBoostStrengthCore(currentAPL, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100);
-    return log2(measuredComp) * strength + ComputeLowAPLLiftLog2Core(currentAPL, lowAPLLift, lowAPLLiftCutoffPercent);
+    float rawStrength = ComputeSceneBoostStrengthCore(currentAPL, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100);
+    float loopStrength = ComputeStableClosedLoopStrengthCore(currentAPL, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100);
+    float liftLog2 = ComputeLowAPLLiftLog2Core(currentAPL, lowAPLLift, lowAPLLiftCutoffPercent);
+
+    float result = log2(measuredComp) * rawStrength + liftLog2;
+    if (rawStrength > loopStrength + 1e-6 && loopStrength > 1e-6)
+    {
+        float baseGain = exp2(log2(measuredComp) * loopStrength);
+        float overScale = rawStrength / loopStrength;
+        float finalGain = 1.0 + (baseGain - 1.0) * overScale;
+        result = log2(max(finalGain, 1.0)) + liftLog2;
+    }
+    return result;
 }
 
 float ComputeCandidateMaxLogGainCore(
@@ -555,15 +723,16 @@ float ComputeCandidateMaxLogGainCore(
     float lowAPLLift)
 {
     float maxComp = max(LookupMeasuredComp1DCore(COMP_APL_POINTS[COMP_APL_COUNT - 1], freezeAPLPct), 1.0);
-    float maxStrength = max(maxMasterStrength, 0.0);
+    float loopMaster = clamp(maxMasterStrength, 0.0, 1.0);
+    float maxStrength = loopMaster;
 
     if (enablePerAPL)
     {
         float maxCurve = 0.0;
         [unroll]
         for (int j = 0; j < PER_APL_STRENGTH_COUNT; ++j)
-            maxCurve = max(maxCurve, max(GetPerAPLBoostStrengthCore(j, s03_10, s14_25, s35_100), 0.0));
-        maxStrength = maxCurve * max(maxMasterStrength, 0.0);
+            maxCurve = max(maxCurve, clamp(GetPerAPLBoostStrengthCore(j, s03_10, s14_25, s35_100), 0.0, 1.0));
+        maxStrength = maxCurve * loopMaster;
     }
 
     float liftLog2 = log2(max(lowAPLLift, 1.0));
@@ -972,6 +1141,8 @@ float EvaluateDisplayAPLResponseFromLogNodes(float4 logA, float logGain, float g
 }
 
 // Solve gain = compensation(APL response) with ten bisection steps.
+// hudAplDelta: optional signed Post-UI HUD APL contribution (postUI_APL - preUI_postBoost_APL)
+// used in Before-HUD (3D World Only) mode so the solver sees total screen ABL without 3D cut lag.
 float SolveClosedLoopDisplayAPLCore(
     float rawAPL,
     float3 responseNodes,
@@ -983,14 +1154,16 @@ float SolveClosedLoopDisplayAPLCore(
     float4 s14_25,
     float4 s35_100,
     float lowAPLLift,
-    float lowAPLLiftCutoffPercent)
+    float lowAPLLiftCutoffPercent,
+    float hudAplDelta)
 {
     float safeRawAPL = saturate(rawAPL);
-    float result = safeRawAPL;
+    float safeHudDelta = clamp(SanitizeFiniteScalar(hudAplDelta), -0.95, 0.95);
+    float result = saturate(safeRawAPL + safeHudDelta);
 
     if (safeRawAPL <= 1e-6)
     {
-        result = 0.0;
+        result = saturate(safeHudDelta);
     }
     else if (gMax > 1e-6)
     {
@@ -1000,9 +1173,9 @@ float SolveClosedLoopDisplayAPLCore(
         float lo = 0.0;
         float hi = gMax;
 
-        float aplLo = safeRawAPL;
+        float aplLo = saturate(safeRawAPL + safeHudDelta);
         float fLo = clamp(
-            ComputeSceneLogGainFromAPLCore(aplLo, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
+            ComputeStableClosedLoopLogGainCore(aplLo, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
             0.0, gMax);
 
         if (fLo <= 1e-6)
@@ -1011,9 +1184,9 @@ float SolveClosedLoopDisplayAPLCore(
         }
         else
         {
-            float aplHi = saturate(responseNodes.z);
+            float aplHi = saturate(saturate(responseNodes.z) + safeHudDelta);
             float fHi = clamp(
-                ComputeSceneLogGainFromAPLCore(aplHi, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
+                ComputeStableClosedLoopLogGainCore(aplHi, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
                 0.0, gMax) - gMax;
 
             if (fHi >= -1e-6)
@@ -1026,9 +1199,9 @@ float SolveClosedLoopDisplayAPLCore(
                 for (int i = 0; i < 10; ++i)
                 {
                     float mid = 0.5 * (lo + hi);
-                    float aplMid = EvaluateDisplayAPLResponseFromLogNodes(logA, mid, gainToNodeScale);
+                    float aplMid = saturate(EvaluateDisplayAPLResponseFromLogNodes(logA, mid, gainToNodeScale) + safeHudDelta);
                     float fMid = clamp(
-                        ComputeSceneLogGainFromAPLCore(aplMid, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
+                        ComputeStableClosedLoopLogGainCore(aplMid, freezeAPLPct, maxMasterStrength, enablePerAPL, s03_10, s14_25, s35_100, lowAPLLift, lowAPLLiftCutoffPercent),
                         0.0, gMax) - mid;
 
                     if (fMid > 0.0)
@@ -1038,7 +1211,7 @@ float SolveClosedLoopDisplayAPLCore(
                 }
 
                 float solvedGain = 0.5 * (lo + hi);
-                result = EvaluateDisplayAPLResponseFromLogNodes(logA, solvedGain, gainToNodeScale);
+                result = saturate(EvaluateDisplayAPLResponseFromLogNodes(logA, solvedGain, gainToNodeScale) + safeHudDelta);
             }
         }
     }
@@ -1170,18 +1343,19 @@ float ComputeScRGBFastScaleCore(
 // 0.000-nit QD-OLED black pixels, zero channels, and unmodified pixels stay strictly untouched.
 float3 ApplyPQ10BitTPDFDitherCore(float3 pqOut, float3 pqOrig, int2 pixelCoord)
 {
+    float3 result = pqOut;
     float maxOut = Max3(pqOut);
-    if (Max3(pqOrig) <= PQ_BLACK || maxOut <= PQ_BLACK || maxOut >= 0.44)
-        return pqOut;
-    if (Max3(abs(pqOut - pqOrig)) <= 1e-6)
-        return pqOut;
-    float shadowWeight = 1.0 - smoothstep(0.32, 0.44, maxOut);
-    float2 p = float2(pixelCoord);
-    float n1 = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
-    float n2 = frac(52.9829189 * frac(dot(p + float2(17.0, 31.0), float2(0.06711056, 0.00583715))));
-    float tpdf = (n1 - n2) * (0.5 / 1023.0) * shadowWeight;
-    float3 nzMask = step(float3(PQ_BLACK + 1e-7, PQ_BLACK + 1e-7, PQ_BLACK + 1e-7), pqOut);
-    return saturate(pqOut + tpdf * nzMask);
+    if (Max3(pqOrig) > PQ_BLACK && maxOut > PQ_BLACK && maxOut < 0.44 && Max3(abs(pqOut - pqOrig)) > 1e-6)
+    {
+        float shadowWeight = 1.0 - smoothstep(0.32, 0.44, maxOut);
+        float2 p = float2(pixelCoord);
+        float n1 = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+        float n2 = frac(52.9829189 * frac(dot(p + float2(17.0, 31.0), float2(0.06711056, 0.00583715))));
+        float tpdf = (n1 - n2) * (0.5 / 1023.0) * shadowWeight;
+        float3 nzMask = step(float3(PQ_BLACK + 1e-7, PQ_BLACK + 1e-7, PQ_BLACK + 1e-7), pqOut);
+        result = saturate(pqOut + tpdf * nzMask);
+    }
+    return result;
 }
 
 // ITU-R BT.2100 ICtCp perceptual cone-response intensity I = 0.5 * (L' + M'):

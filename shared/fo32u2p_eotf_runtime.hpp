@@ -7,7 +7,7 @@
 //   - WuWa_GlareBloom_EOTF.addon64 (WuWa_GlareBloom / WuWa_HDR_FO32U2P_Suite)
 //
 // Contains:
-//   1. EotfConfig + kEotfDefaults + 240-byte EotfAddonCB + BuildEotfAddonCB()
+//   1. EotfConfig + kEotfDefaults + 224-byte EotfAddonCB + BuildEotfAddonCB()
 //   2. Atomic preset-first INI persistence (UTF-8 BOM / CRLF / LF preserving)
 //   3. ReShade KeyScreenshot hotkey reader
 //   4. HDR format/color-space detection + D3D12 Typed UAV Load feature check
@@ -33,7 +33,29 @@
 namespace fo32_runtime {
 
 // ============================================================================
-// 1. Shared Constant Buffer (240 bytes / 60 DWORDs) & EOTF Settings
+// 0. Monitor Profile Constants (Keep synced with fo32u2p_f06_eotf_core.hlsli)
+// ============================================================================
+// Tuned for Gigabyte AORUS FO32U2P (Peak 1000, Firmware F06).
+// Edit this block alongside the top block of fo32u2p_f06_eotf_core.hlsli to
+// adapt default values and slider ranges for another OLED display.
+inline constexpr float kMonitorDefaultRollOffNits  = 1000.0f;
+inline constexpr float kMonitorDefaultRefWhiteNits = 1000.0f;
+inline constexpr float kMonitorMaxNits             = 4000.0f;
+inline constexpr float kMonitorDefaultPerApl03     = 0.40f;
+inline constexpr float kMonitorDefaultPerApl05     = 0.80f;
+inline constexpr float kMonitorDefaultPerApl07     = 0.90f;
+inline constexpr float kMonitorDefaultPerApl10     = 0.80f;
+inline constexpr float kMonitorDefaultPerApl14     = 0.65f;
+inline constexpr float kMonitorDefaultPerApl18     = 0.54f;
+inline constexpr float kMonitorDefaultPerApl22     = 0.50f;
+inline constexpr float kMonitorDefaultPerApl25     = 0.50f;
+inline constexpr float kMonitorDefaultPerApl35     = 0.50f;
+inline constexpr float kMonitorDefaultPerApl50     = 0.50f;
+inline constexpr float kMonitorDefaultPerApl75     = 0.50f;
+inline constexpr float kMonitorDefaultPerApl100    = 0.50f;
+
+// ============================================================================
+// 1. Shared Constant Buffer (224 bytes / 56 DWORDs) & EOTF Settings
 // ============================================================================
 
 struct alignas(16) EotfAddonCB {
@@ -45,7 +67,7 @@ struct alignas(16) EotfAddonCB {
     uint32_t MeasurementClockMs;
     uint32_t EnableEOTFBoost;
     uint32_t BoostMode;                 // 0 = Fast, 1 = Full
-    int32_t  EffectiveInputMode;        // 0 = scRGB, 1 = PQ
+    int32_t  EffectiveInputMode;        // 0 = scRGB, 1 = PQ, 4 = RenoDX Pre-UI FP16
 
     float    MaxAPLBoostStrength;
     float    BoostRollOff;
@@ -73,36 +95,31 @@ struct alignas(16) EotfAddonCB {
 
     float    CompensationFreezeAPLPercent;
     float    APLReferenceWhiteNits;
-    float    SignalReferenceNits;
-    float    LowAPLLift;
-
-    float    LowAPLLiftCutoffPercent;
-    int32_t  APLMetricMode;
-    float    APLMetricBlendMaxWeight;
     uint32_t EnableNeuralSharpen;
-
     float    NeuralSharpenIntensity;
+
     float    NeuralSharpenMotionBoost;
     uint32_t EnableSplitScreenCompare;
     float    SplitScreenPosition;
-
-    uint32_t EnableHighlightClippingView;
     uint32_t ShowOSD;
+
     float    OSDBrightness;
     uint32_t RollingPhases;
-
     uint32_t TileCountX;
     uint32_t TileCountY;
+
     uint32_t RollingRowSlots;
     uint32_t HalfWidth;
-
     uint32_t HalfHeight;
-    uint32_t Pad0;
-    uint32_t Pad1;
+    float    PreUIWhiteNits;
+
+    int32_t  PreUIGamma;                // 0 = sRGB, 1 = Gamma 2.2, 2 = Gamma 2.4
+    uint32_t HudMeasurePass;            // 0 = Pre-UI post-boost, 1 = Post-UI final, 2 = Clear HUD APL state
+    uint32_t UseHudAplDelta;            // 1 = include measured Post-UI HUD APL delta in solver (Before-HUD 3D-only mode)
     uint32_t Pad2;
 };
 
-static_assert(sizeof(EotfAddonCB) == 240, "EotfAddonCB must stay 240 bytes (60 DWORDs)");
+static_assert(sizeof(EotfAddonCB) == 224, "EotfAddonCB must stay 224 bytes (56 DWORDs)");
 static_assert((sizeof(EotfAddonCB) % 16) == 0, "EotfAddonCB must be 16-byte aligned");
 static_assert((sizeof(EotfAddonCB) / sizeof(uint32_t)) + 3 <= 64, "DX12 root signature 64-DWORD budget");
 
@@ -111,7 +128,7 @@ struct EotfConfig {
     int   boost_mode                    = 1;     // 0 = Fast, 1 = Full
     bool  exclude_from_screenshots      = true;
     float max_apl_boost_strength        = 1.00f;
-    float boost_roll_off                = 1080.0f;
+    float boost_roll_off                = kMonitorDefaultRollOffNits;
     float highlight_contrast_strength   = 75.0f;
     bool  enable_shadow_protection      = true;
     float shadow_protect_nits           = 1.50f;
@@ -122,33 +139,32 @@ struct EotfConfig {
 
     // Collapsed: Per-Brightness-Level Fine Tuning
     bool  enable_per_apl_boost_strength = true;
-    float per_apl_03                    = 0.40f;
-    float per_apl_05                    = 0.80f;
-    float per_apl_07                    = 0.90f;
-    float per_apl_10                    = 0.80f;
-    float per_apl_14                    = 0.65f;
-    float per_apl_18                    = 0.54f;
-    float per_apl_22                    = 0.50f;
-    float per_apl_25                    = 0.50f;
-    float per_apl_35                    = 0.50f;
-    float per_apl_50                    = 0.50f;
-    float per_apl_75                    = 0.50f;
-    float per_apl_100                   = 0.50f;
+    float per_apl_03                    = kMonitorDefaultPerApl03;
+    float per_apl_05                    = kMonitorDefaultPerApl05;
+    float per_apl_07                    = kMonitorDefaultPerApl07;
+    float per_apl_10                    = kMonitorDefaultPerApl10;
+    float per_apl_14                    = kMonitorDefaultPerApl14;
+    float per_apl_18                    = kMonitorDefaultPerApl18;
+    float per_apl_22                    = kMonitorDefaultPerApl22;
+    float per_apl_25                    = kMonitorDefaultPerApl25;
+    float per_apl_35                    = kMonitorDefaultPerApl35;
+    float per_apl_50                    = kMonitorDefaultPerApl50;
+    float per_apl_75                    = kMonitorDefaultPerApl75;
+    float per_apl_100                   = kMonitorDefaultPerApl100;
 
     // Collapsed: Optional HDR Sharpening
     bool  enable_neural_sharpen         = false;
     float neural_sharpen_intensity      = 0.25f;
     float neural_sharpen_motion_boost   = 0.00f;
 
-    // Collapsed: Compare & Warning Tools
+    // Collapsed: Compare & Stats Tools
     bool  enable_split_screen_compare   = false;
     float split_screen_position         = 0.50f;
-    bool  enable_highlight_clip_view    = false;
     bool  show_osd                      = false;
     float osd_brightness                = 0.50f;
 
     // Collapsed: Advanced
-    int   hook_timing                   = 0;     // 0 = Automatic (Before Frame Gen), 1 = Force Standard
+    int   hook_timing                   = 0;     // 0 = Automatic (Before Frame Gen), 1 = Force Standard, 2 = Before HUD (3D Only, WuWa)
     float near_black_lift_range_nits    = 10.0f;
     float color_preserving_boost_knee   = 0.85f;
     float boost_roll_off_shape          = 1.25f;
@@ -156,25 +172,21 @@ struct EotfConfig {
     float transition_fall_scale         = 0.65f;
     int   apl_measurement_rate          = 120;
     float compensation_freeze_apl_pct   = 0.0f;
-    float apl_reference_white_nits      = 1000.0f;
-    int   apl_input_mode                = 2;     // 0 = Windows Linear HDR, 1 = HDR10 PQ, 2 = Auto
-    float signal_reference_nits         = 80.0f;
-    int   apl_metric_mode               = 0;     // 0 = Luma, 1 = RGB Mean, 2 = Blend
-    float apl_metric_blend_max_weight   = 50.0f;
-    float low_apl_lift                  = 1.0f;
-    float low_apl_lift_cutoff_pct       = 3.0f;
+    float apl_reference_white_nits      = kMonitorDefaultRefWhiteNits;
+    int   hotkey_eotf                   = 0;     // VK code (0 = unbound; preserved across resets)
 };
 
 inline constexpr EotfConfig kEotfBaseDefaults{};
 
 inline bool ComputeEotfNeed(const EotfConfig &c) {
     return c.enable_eotf_boost || c.enable_neural_sharpen ||
-           c.enable_split_screen_compare || c.enable_highlight_clip_view ||
-           c.show_osd;
+           c.enable_split_screen_compare || c.show_osd;
 }
 
 inline EotfAddonCB BuildEotfAddonCB(uint32_t w, uint32_t h, const EotfConfig &cfg,
-                                    float eff_rolloff, int eff_mode, uint32_t clock_ms) {
+                                    float eff_rolloff, int eff_mode, uint32_t clock_ms,
+                                    float pre_ui_white_nits = 203.0f, int pre_ui_gamma = 1,
+                                    uint32_t hud_measure_pass = 0u, uint32_t use_hud_apl_delta = 0u) {
     EotfAddonCB cb = {};
     cb.BufferWidth = w;
     cb.BufferHeight = h;
@@ -223,29 +235,27 @@ inline EotfAddonCB BuildEotfAddonCB(uint32_t w, uint32_t h, const EotfConfig &cf
 
     cb.CompensationFreezeAPLPercent = cfg.compensation_freeze_apl_pct;
     cb.APLReferenceWhiteNits = cfg.apl_reference_white_nits;
-    cb.SignalReferenceNits = cfg.signal_reference_nits;
-    cb.LowAPLLift = cfg.low_apl_lift;
-
-    cb.LowAPLLiftCutoffPercent = cfg.low_apl_lift_cutoff_pct;
-    cb.APLMetricMode = cfg.apl_metric_mode;
-    cb.APLMetricBlendMaxWeight = cfg.apl_metric_blend_max_weight;
     cb.EnableNeuralSharpen = cfg.enable_neural_sharpen ? 1u : 0u;
-
     cb.NeuralSharpenIntensity = cfg.neural_sharpen_intensity;
+
     cb.NeuralSharpenMotionBoost = cfg.neural_sharpen_motion_boost;
     cb.EnableSplitScreenCompare = cfg.enable_split_screen_compare ? 1u : 0u;
     cb.SplitScreenPosition = cfg.split_screen_position;
-
-    cb.EnableHighlightClippingView = cfg.enable_highlight_clip_view ? 1u : 0u;
     cb.ShowOSD = cfg.show_osd ? 1u : 0u;
+
     cb.OSDBrightness = cfg.osd_brightness;
     cb.RollingPhases = 6u;
-
     cb.TileCountX = (w + 31u) / 32u;
     cb.TileCountY = (h + 31u) / 32u;
+
     cb.RollingRowSlots = (cb.TileCountY + cb.RollingPhases - 1u) / cb.RollingPhases;
     cb.HalfWidth = (w + 1u) / 2u;
     cb.HalfHeight = (h + 1u) / 2u;
+    cb.PreUIWhiteNits = pre_ui_white_nits;
+    cb.PreUIGamma = std::clamp(pre_ui_gamma, 0, 2);
+    cb.HudMeasurePass = hud_measure_pass;
+    cb.UseHudAplDelta = use_hud_apl_delta;
+    cb.Pad2 = 0u;
     return cb;
 }
 
@@ -385,7 +395,6 @@ inline std::vector<std::pair<std::string, std::string>> SerializeEotfConfigPairs
 
         { "EnableSplitScreenCompare",     FormatBoolIni(c.enable_split_screen_compare) },
         { "SplitScreenPosition",          FormatFloatIni(c.split_screen_position) },
-        { "EnableHighlightClippingView",  FormatBoolIni(c.enable_highlight_clip_view) },
         { "ShowOSD",                      FormatBoolIni(c.show_osd) },
         { "OSDBrightness",                FormatFloatIni(c.osd_brightness) },
 
@@ -398,12 +407,7 @@ inline std::vector<std::pair<std::string, std::string>> SerializeEotfConfigPairs
         { "APLMeasurementRate",           FormatIntIni(c.apl_measurement_rate) },
         { "CompensationFreezeAPLPercent", FormatFloatIni(c.compensation_freeze_apl_pct) },
         { "APLReferenceWhiteNits",        FormatFloatIni(c.apl_reference_white_nits) },
-        { "APLInputMode",                 FormatIntIni(c.apl_input_mode) },
-        { "SIGNAL_REFERENCE_NITS",        FormatFloatIni(c.signal_reference_nits) },
-        { "APLMetricMode",                FormatIntIni(c.apl_metric_mode) },
-        { "APLMetricBlendMaxWeight",      FormatFloatIni(c.apl_metric_blend_max_weight) },
-        { "LowAPLLift",                   FormatFloatIni(c.low_apl_lift) },
-        { "LowAPLLiftCutoffPercent",      FormatFloatIni(c.low_apl_lift_cutoff_pct) },
+        { "HotkeyEOTF",                   FormatIntIni(c.hotkey_eotf) },
     };
 }
 
@@ -412,7 +416,7 @@ inline bool ApplyEotfKeyValue(const std::string &key, const std::string &val, Eo
     else if (key == "BoostMode")                    c.boost_mode = std::clamp(ParseIniInt(val, c.boost_mode), 0, 1);
     else if (key == "ExcludeFromScreenshots")       c.exclude_from_screenshots = ParseIniBool(val, c.exclude_from_screenshots);
     else if (key == "MaxAPLBoostStrength")          c.max_apl_boost_strength = std::clamp(ParseIniFloat(val, c.max_apl_boost_strength), 0.0f, 2.0f);
-    else if (key == "BoostRollOff")                 c.boost_roll_off = std::clamp(ParseIniFloat(val, c.boost_roll_off), 0.0f, 1500.0f);
+    else if (key == "BoostRollOff")                 c.boost_roll_off = std::clamp(ParseIniFloat(val, c.boost_roll_off), 0.0f, kMonitorMaxNits);
     else if (key == "HighlightContrastStrength")    c.highlight_contrast_strength = std::clamp(ParseIniFloat(val, c.highlight_contrast_strength), 0.0f, 150.0f);
     else if (key == "EnableShadowProtection")       c.enable_shadow_protection = ParseIniBool(val, c.enable_shadow_protection);
     else if (key == "ShadowProtectNits")            c.shadow_protect_nits = std::clamp(ParseIniFloat(val, c.shadow_protect_nits), 0.0f, 15.0f);
@@ -441,11 +445,10 @@ inline bool ApplyEotfKeyValue(const std::string &key, const std::string &val, Eo
 
     else if (key == "EnableSplitScreenCompare")     c.enable_split_screen_compare = ParseIniBool(val, c.enable_split_screen_compare);
     else if (key == "SplitScreenPosition")          c.split_screen_position = std::clamp(ParseIniFloat(val, c.split_screen_position), 0.0f, 1.0f);
-    else if (key == "EnableHighlightClippingView")  c.enable_highlight_clip_view = ParseIniBool(val, c.enable_highlight_clip_view);
     else if (key == "ShowOSD")                      c.show_osd = ParseIniBool(val, c.show_osd);
     else if (key == "OSDBrightness")                c.osd_brightness = std::clamp(ParseIniFloat(val, c.osd_brightness), 0.05f, 1.0f);
 
-    else if (key == "HookTiming")                   c.hook_timing = std::clamp(ParseIniInt(val, c.hook_timing), 0, 1);
+    else if (key == "HookTiming")                   c.hook_timing = std::clamp(ParseIniInt(val, c.hook_timing), 0, 2);
     else if (key == "NearBlackLiftRangeNits")       c.near_black_lift_range_nits = std::clamp(ParseIniFloat(val, c.near_black_lift_range_nits), 0.5f, 50.0f);
     else if (key == "COLOR_PRESERVING_BOOST_KNEE")  c.color_preserving_boost_knee = std::clamp(ParseIniFloat(val, c.color_preserving_boost_knee), 0.50f, 0.98f);
     else if (key == "BoostRollOffShape")            c.boost_roll_off_shape = std::clamp(ParseIniFloat(val, c.boost_roll_off_shape), 0.25f, 4.0f);
@@ -453,13 +456,8 @@ inline bool ApplyEotfKeyValue(const std::string &key, const std::string &val, Eo
     else if (key == "TransitionFallScale")          c.transition_fall_scale = std::clamp(ParseIniFloat(val, c.transition_fall_scale), 0.1f, 2.0f);
     else if (key == "APLMeasurementRate")           c.apl_measurement_rate = std::clamp(ParseIniInt(val, c.apl_measurement_rate), 30, 360);
     else if (key == "CompensationFreezeAPLPercent") c.compensation_freeze_apl_pct = std::clamp(ParseIniFloat(val, c.compensation_freeze_apl_pct), 0.0f, 95.0f);
-    else if (key == "APLReferenceWhiteNits")        c.apl_reference_white_nits = std::clamp(ParseIniFloat(val, c.apl_reference_white_nits), 10.0f, 1500.0f);
-    else if (key == "APLInputMode")                 c.apl_input_mode = std::clamp(ParseIniInt(val, c.apl_input_mode), 0, 2);
-    else if (key == "SIGNAL_REFERENCE_NITS")        c.signal_reference_nits = std::clamp(ParseIniFloat(val, c.signal_reference_nits), 1.0f, 200.0f);
-    else if (key == "APLMetricMode")                c.apl_metric_mode = std::clamp(ParseIniInt(val, c.apl_metric_mode), 0, 2);
-    else if (key == "APLMetricBlendMaxWeight")      c.apl_metric_blend_max_weight = std::clamp(ParseIniFloat(val, c.apl_metric_blend_max_weight), 0.0f, 100.0f);
-    else if (key == "LowAPLLift")                   c.low_apl_lift = std::clamp(ParseIniFloat(val, c.low_apl_lift), 1.0f, 1.5f);
-    else if (key == "LowAPLLiftCutoffPercent")      c.low_apl_lift_cutoff_pct = std::clamp(ParseIniFloat(val, c.low_apl_lift_cutoff_pct), 0.5f, 30.0f);
+    else if (key == "APLReferenceWhiteNits")        c.apl_reference_white_nits = std::clamp(ParseIniFloat(val, c.apl_reference_white_nits), 10.0f, kMonitorMaxNits);
+    else if (key == "HotkeyEOTF")                   c.hotkey_eotf = std::clamp(ParseIniInt(val, c.hotkey_eotf), 0, 255);
     else return false;
     return true;
 }
@@ -705,7 +703,7 @@ inline bool IsSwapchainHdrFormat(reshade::api::format fmt) {
     }
 }
 
-inline int DetectSwapchainInputMode(reshade::api::color_space cs, reshade::api::format fmt, int user_input_mode) {
+inline int DetectSwapchainInputMode(reshade::api::color_space cs, reshade::api::format fmt, int user_input_mode = 2) {
     using reshade::api::color_space;
     using reshade::api::format;
     if (user_input_mode == 0) return 0; // scRGB
@@ -799,7 +797,6 @@ inline void ResetEotfSharpen(EotfConfig &c) {
 inline bool IsEotfToolsModified(const EotfConfig &c) {
     return c.enable_split_screen_compare != kEotfBaseDefaults.enable_split_screen_compare ||
            std::fabs(c.split_screen_position - kEotfBaseDefaults.split_screen_position) > 1e-4f ||
-           c.enable_highlight_clip_view != kEotfBaseDefaults.enable_highlight_clip_view ||
            c.show_osd != kEotfBaseDefaults.show_osd ||
            std::fabs(c.osd_brightness - kEotfBaseDefaults.osd_brightness) > 1e-4f;
 }
@@ -807,31 +804,22 @@ inline bool IsEotfToolsModified(const EotfConfig &c) {
 inline void ResetEotfTools(EotfConfig &c) {
     c.enable_split_screen_compare = kEotfBaseDefaults.enable_split_screen_compare;
     c.split_screen_position       = kEotfBaseDefaults.split_screen_position;
-    c.enable_highlight_clip_view  = kEotfBaseDefaults.enable_highlight_clip_view;
     c.show_osd                    = kEotfBaseDefaults.show_osd;
     c.osd_brightness              = kEotfBaseDefaults.osd_brightness;
 }
 
 inline bool IsEotfAdvModified(const EotfConfig &c) {
-    return c.hook_timing != kEotfBaseDefaults.hook_timing ||
-           std::fabs(c.near_black_lift_range_nits - kEotfBaseDefaults.near_black_lift_range_nits) > 1e-3f ||
+    return std::fabs(c.near_black_lift_range_nits - kEotfBaseDefaults.near_black_lift_range_nits) > 1e-3f ||
            std::fabs(c.color_preserving_boost_knee - kEotfBaseDefaults.color_preserving_boost_knee) > 1e-4f ||
            std::fabs(c.boost_roll_off_shape - kEotfBaseDefaults.boost_roll_off_shape) > 1e-4f ||
            std::fabs(c.transition_speed - kEotfBaseDefaults.transition_speed) > 1e-4f ||
            std::fabs(c.transition_fall_scale - kEotfBaseDefaults.transition_fall_scale) > 1e-4f ||
            c.apl_measurement_rate != kEotfBaseDefaults.apl_measurement_rate ||
            std::fabs(c.compensation_freeze_apl_pct - kEotfBaseDefaults.compensation_freeze_apl_pct) > 1e-3f ||
-           std::fabs(c.apl_reference_white_nits - kEotfBaseDefaults.apl_reference_white_nits) > 1e-2f ||
-           c.apl_input_mode != kEotfBaseDefaults.apl_input_mode ||
-           std::fabs(c.signal_reference_nits - kEotfBaseDefaults.signal_reference_nits) > 1e-2f ||
-           c.apl_metric_mode != kEotfBaseDefaults.apl_metric_mode ||
-           std::fabs(c.apl_metric_blend_max_weight - kEotfBaseDefaults.apl_metric_blend_max_weight) > 1e-2f ||
-           std::fabs(c.low_apl_lift - kEotfBaseDefaults.low_apl_lift) > 1e-4f ||
-           std::fabs(c.low_apl_lift_cutoff_pct - kEotfBaseDefaults.low_apl_lift_cutoff_pct) > 1e-3f;
+           std::fabs(c.apl_reference_white_nits - kEotfBaseDefaults.apl_reference_white_nits) > 1e-2f;
 }
 
 inline void ResetEotfAdv(EotfConfig &c) {
-    c.hook_timing                 = kEotfBaseDefaults.hook_timing;
     c.near_black_lift_range_nits  = kEotfBaseDefaults.near_black_lift_range_nits;
     c.color_preserving_boost_knee = kEotfBaseDefaults.color_preserving_boost_knee;
     c.boost_roll_off_shape        = kEotfBaseDefaults.boost_roll_off_shape;
@@ -840,12 +828,37 @@ inline void ResetEotfAdv(EotfConfig &c) {
     c.apl_measurement_rate        = kEotfBaseDefaults.apl_measurement_rate;
     c.compensation_freeze_apl_pct = kEotfBaseDefaults.compensation_freeze_apl_pct;
     c.apl_reference_white_nits    = kEotfBaseDefaults.apl_reference_white_nits;
-    c.apl_input_mode              = kEotfBaseDefaults.apl_input_mode;
-    c.signal_reference_nits       = kEotfBaseDefaults.signal_reference_nits;
-    c.apl_metric_mode             = kEotfBaseDefaults.apl_metric_mode;
-    c.apl_metric_blend_max_weight = kEotfBaseDefaults.apl_metric_blend_max_weight;
-    c.low_apl_lift                = kEotfBaseDefaults.low_apl_lift;
-    c.low_apl_lift_cutoff_pct     = kEotfBaseDefaults.low_apl_lift_cutoff_pct;
+}
+
+inline const char *GetKeyName(int keycode) {
+    if (keycode <= 0 || keycode >= 256) return "";
+    static const char *kKeyNames[256] = {
+        "", "Left Mouse", "Right Mouse", "Cancel", "Middle Mouse", "X1 Mouse", "X2 Mouse", "", "Backspace", "Tab", "", "", "Clear", "Enter", "", "",
+        "Shift", "Control", "Alt", "Pause", "Caps Lock", "", "", "", "", "", "", "Escape", "", "", "", "",
+        "Space", "Page Up", "Page Down", "End", "Home", "Left Arrow", "Up Arrow", "Right Arrow", "Down Arrow", "Select", "", "", "Print Screen", "Insert", "Delete", "Help",
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "", "", "", "", "", "",
+        "", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+        "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "Left Win", "Right Win", "Apps", "", "Sleep",
+        "Numpad 0", "Numpad 1", "Numpad 2", "Numpad 3", "Numpad 4", "Numpad 5", "Numpad 6", "Numpad 7", "Numpad 8", "Numpad 9", "Numpad *", "Numpad +", "", "Numpad -", "Numpad .", "Numpad /",
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16",
+        "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", "", "", "", "", "", "", "", "",
+        "Num Lock", "Scroll Lock", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "Left Shift", "Right Shift", "Left Ctrl", "Right Ctrl", "Left Alt", "Right Alt", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", ";", "=", ",", "-", ".", "/",
+        "`", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "[", "\\", "]", "'", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""
+    };
+    return kKeyNames[keycode];
+}
+
+inline bool IsGameWindowFocused() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == GetCurrentProcessId();
 }
 
 } // namespace fo32_runtime

@@ -388,7 +388,7 @@ uniform float BoostRollOff <
     ui_type = "slider";
     ui_min = 0.0; ui_max = MONITOR_ROLLOFF_SLIDER_MAX; ui_step = 1.0;
     ui_label = "Peak Brightness Limit (Nits)";
-    UI_TOOLTIP("Sets the top brightness (in nits) where added boost gently fades out so bright highlights keep their detail (1080 matches Windows HDR Calibration).")
+    UI_TOOLTIP("Sets the top brightness (in nits) where added boost gently fades out so bright highlights keep their detail (1000 default).")
 > = MONITOR_DEFAULT_ROLLOFF_NITS;
 
 uniform float HighlightContrastStrength <
@@ -476,7 +476,7 @@ uniform float APLBoostStrength03 <
     ui_category_closed = true;
     ui_label = "Very Dark Scenes Boost (3% Bright)";
     UI_TOOLTIP("Boost level for 3% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.40;
+> = MONITOR_DEFAULT_PER_APL_03;
 
 uniform float APLBoostStrength05 <
     ui_type = "slider";
@@ -485,7 +485,7 @@ uniform float APLBoostStrength05 <
     ui_category_closed = true;
     ui_label = "Dim Scenes Boost (5% Bright)";
     UI_TOOLTIP("Boost level for 5% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.80;
+> = MONITOR_DEFAULT_PER_APL_05;
 
 uniform float APLBoostStrength07 <
     ui_type = "slider";
@@ -494,7 +494,7 @@ uniform float APLBoostStrength07 <
     ui_category_closed = true;
     ui_label = "Indoor / Night Scenes Boost (7% Bright)";
     UI_TOOLTIP("Boost level for 7% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.90;
+> = MONITOR_DEFAULT_PER_APL_07;
 
 uniform float APLBoostStrength10 <
     ui_type = "slider";
@@ -503,7 +503,7 @@ uniform float APLBoostStrength10 <
     ui_category_closed = true;
     ui_label = "Low-Mid Scenes Boost (10% Bright)";
     UI_TOOLTIP("Boost level for 10% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.80;
+> = MONITOR_DEFAULT_PER_APL_10;
 
 uniform float APLBoostStrength14 <
     ui_type = "slider";
@@ -512,7 +512,7 @@ uniform float APLBoostStrength14 <
     ui_category_closed = true;
     ui_label = "Shaded Scenes Boost (14% Bright)";
     UI_TOOLTIP("Boost level for 14% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.65;
+> = MONITOR_DEFAULT_PER_APL_14;
 
 uniform float APLBoostStrength18 <
     ui_type = "slider";
@@ -521,7 +521,7 @@ uniform float APLBoostStrength18 <
     ui_category_closed = true;
     ui_label = "Balanced Scenes Boost (18% Bright)";
     UI_TOOLTIP("Boost level for 18% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.54;
+> = MONITOR_DEFAULT_PER_APL_18;
 
 uniform float APLBoostStrength22 <
     ui_type = "slider";
@@ -530,7 +530,7 @@ uniform float APLBoostStrength22 <
     ui_category_closed = true;
     ui_label = "Daylight Shadowed Scenes Boost (22% Bright)";
     UI_TOOLTIP("Boost level for 22% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.50;
+> = MONITOR_DEFAULT_PER_APL_22;
 
 uniform float APLBoostStrength25 <
     ui_type = "slider";
@@ -539,7 +539,7 @@ uniform float APLBoostStrength25 <
     ui_category_closed = true;
     ui_label = "Normal Daylight Scenes Boost (25% Bright)";
     UI_TOOLTIP("Boost level for 25% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.50;
+> = MONITOR_DEFAULT_PER_APL_25;
 
 uniform float APLBoostStrength35 <
     ui_type = "slider";
@@ -548,7 +548,7 @@ uniform float APLBoostStrength35 <
     ui_category_closed = true;
     ui_label = "Bright Outdoor Scenes Boost (35% Bright)";
     UI_TOOLTIP("Boost level for 35% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.50;
+> = MONITOR_DEFAULT_PER_APL_35;
 
 uniform float APLBoostStrength50 <
     ui_type = "slider";
@@ -557,7 +557,7 @@ uniform float APLBoostStrength50 <
     ui_category_closed = true;
     ui_label = "Very Bright Scenes Boost (50% Bright)";
     UI_TOOLTIP("Boost level for 50% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.50;
+> = MONITOR_DEFAULT_PER_APL_50;
 
 uniform float APLBoostStrength75 <
     ui_type = "slider";
@@ -566,7 +566,7 @@ uniform float APLBoostStrength75 <
     ui_category_closed = true;
     ui_label = "Bright Sky / Snow Scenes Boost (75% Bright)";
     UI_TOOLTIP("Boost level for 75% overall screen brightness scenes, multiplied by Overall Boost Strength.")
-> = 0.50;
+> = MONITOR_DEFAULT_PER_APL_75;
 
 uniform float APLBoostStrength100 <
     ui_type = "slider";
@@ -575,7 +575,7 @@ uniform float APLBoostStrength100 <
     ui_category_closed = true;
     ui_label = "Full-White Screen Boost (100% Bright)";
     UI_TOOLTIP("Boost level for 100% bright full-screen flashes, multiplied by Overall Boost Strength.")
-> = 0.50;
+> = MONITOR_DEFAULT_PER_APL_100;
 #endif
 
 
@@ -608,14 +608,14 @@ uniform float NeuralSharpenMotionBoost <
 
 
 uniform bool EnableSplitScreenCompare <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_label = "Split-Screen Before / After";
     UI_TOOLTIP("Shows the original unboosted image on the left and the boosted image on the right.")
 > = false;
 
 uniform float SplitScreenPosition <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 0.05; ui_max = 0.95; ui_step = 0.01;
@@ -623,22 +623,15 @@ uniform float SplitScreenPosition <
     UI_TOOLTIP("Moves the Before / After divider line left or right across the screen.")
 > = 0.50;
 
-uniform bool EnableHighlightClippingView <
-    ui_category = "Compare & Warning Tools";
-    ui_category_closed = true;
-    ui_label = "Highlight Over-Limit Warning (Magenta)";
-    UI_TOOLTIP("Tints pixels brighter than your Peak Brightness Limit in bright magenta so you can spot clipping.")
-> = false;
-
 uniform bool ShowOSD <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_label = "Show Live Brightness Stats";
     UI_TOOLTIP("Displays incoming scene brightness, adjusted brightness, peak screen nits, and HDR mode in the top-right corner.")
 > = false;
 
 uniform float OSDBrightness <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 0.01; ui_max = 1.0; ui_step = 0.01;
@@ -719,8 +712,8 @@ uniform float APLReferenceWhiteNits <
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 10.0; ui_max = MONITOR_REF_WHITE_SLIDER_MAX; ui_step = 1.0;
-    ui_label = "Full-Screen White Brightness Target (Nits)";
-    UI_TOOLTIP("Sets the brightness level (in nits) counted as a 100% bright white frame when measuring the scene.")
+    ui_label = "Panel Reference White for APL Meter (Nits)";
+    UI_TOOLTIP("Brightness level (in nits) treated as 100% APL by the panel dimming table and saturated-highlight ceiling (1000 default for Peak 1000 OLEDs; adjustable up to 4000 nits for other displays).")
 > = MONITOR_DEFAULT_REF_WHITE_NITS;
 
 uniform int APLInputMode <
@@ -785,28 +778,28 @@ bool ShouldBypassForScreenshot()
 
 #if ENABLE_APL_GRAPH
 uniform bool ShowAPLGraph <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_label = "Show Brightness Response Graph";
     UI_TOOLTIP("Shows original, monitor-dimmed, boosted, and target reference brightness curves.")
 > = false;
 
 uniform bool GraphShowBT2390Reference <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_label = "Show Reference Tone Curve";
     UI_TOOLTIP("Draws a standard HDR reference tone curve on the graph for comparison.")
 > = false;
 
 uniform bool GraphUseFullFieldWindowProjection <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_label = "Show Window-Size Brightness Mode";
     UI_TOOLTIP("Simulates measured white-box window sizes instead of a fixed scene brightness percentage.")
 > = true;
 
 uniform int GraphProjectionWindowSize <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "combo";
     ui_items = "100% Window\0 50% Window\0 25% Window\0 15% Window\0 10% Window\0";
@@ -815,7 +808,7 @@ uniform int GraphProjectionWindowSize <
 > = 0;
 
 uniform float GraphAPLIndex <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 0.0; ui_max = 50.0; ui_step = 0.01;
@@ -824,7 +817,7 @@ uniform float GraphAPLIndex <
 > = 50.0;
 
 uniform float GraphInputSignalLimitNits <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 0.0; ui_max = 4000.0; ui_step = 1.0;
@@ -833,7 +826,7 @@ uniform float GraphInputSignalLimitNits <
 > = 0.0;
 
 uniform float GraphAxisMaxNits <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 100.0; ui_max = 10000.0; ui_step = 1.0;
@@ -842,7 +835,7 @@ uniform float GraphAxisMaxNits <
 > = MONITOR_DEFAULT_GRAPH_AXIS_NITS;
 
 uniform float GraphOpacity <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_type = "slider";
     ui_min = 0.05; ui_max = 1.0; ui_step = 0.01;
@@ -851,7 +844,7 @@ uniform float GraphOpacity <
 > = 0.5;
 
 uniform bool GraphUsePQSpace <
-    ui_category = "Compare & Warning Tools";
+    ui_category = "Compare & Stats Tools";
     ui_category_closed = true;
     ui_label = "Use Perceptual Graph Spacing";
     UI_TOOLTIP("Spaces the graph axes evenly by how human eyes perceive brightness while keeping nit labels.")
@@ -1582,18 +1575,35 @@ float ComputeLowAPLLiftLog2(float currentAPL)
 #endif
 }
 
-float ComputeSceneLogGainFromMeasuredComp(float measuredComp, float currentAPL)
-{
-    float safeMeasuredComp = max(measuredComp, 1.0);
-    return log2(safeMeasuredComp) * ComputeSceneBoostStrength(currentAPL)
-         + ComputeLowAPLLiftLog2(currentAPL);
-}
-
 float ComputeSceneLogGainFromAPL(float currentAPL)
 {
-    float aplPct = saturate(currentAPL) * 100.0;
-    float measuredComp = max(LookupMeasuredComp1D(aplPct), 1.0);
-    return ComputeSceneLogGainFromMeasuredComp(measuredComp, currentAPL);
+#if PER_APL_BOOST_STRENGTH_ENABLE
+    bool perAplEnabled = EnablePerAPLBoostStrength;
+    float4 s03_10 = float4(APLBoostStrength03, APLBoostStrength05, APLBoostStrength07, APLBoostStrength10);
+    float4 s14_25 = float4(APLBoostStrength14, APLBoostStrength18, APLBoostStrength22, APLBoostStrength25);
+    float4 s35_100 = float4(APLBoostStrength35, APLBoostStrength50, APLBoostStrength75, APLBoostStrength100);
+#else
+    bool perAplEnabled = false;
+    float4 s03_10 = float4(1.0, 1.0, 1.0, 1.0);
+    float4 s14_25 = float4(1.0, 1.0, 1.0, 1.0);
+    float4 s35_100 = float4(1.0, 1.0, 1.0, 1.0);
+#endif
+#if ENABLE_LOW_APL_LIFT
+    float lift = LowAPLLift;
+    float liftCutoff = LowAPLLiftCutoffPercent;
+#else
+    float lift = 1.0;
+    float liftCutoff = 3.0;
+#endif
+    return ComputeSceneLogGainFromAPLCore(
+        currentAPL,
+        CompensationFreezeAPLPercent,
+        MaxAPLBoostStrength,
+        perAplEnabled,
+        s03_10, s14_25, s35_100,
+        lift,
+        liftCutoff
+    );
 }
 
 float ComputeCandidateMaxLogGain()
@@ -2019,7 +2029,8 @@ float SolveClosedLoopDisplayAPLFromResponseNodes(float rawAPL, float3 responseNo
         rawAPL, responseNodes, gMax,
         CompensationFreezeAPLPercent, MaxAPLBoostStrength, perAplEnabled,
         s03_10, s14_25, s35_100,
-        lift, cutoff
+        lift, cutoff,
+        0.0
     );
 }
 
@@ -3165,6 +3176,7 @@ float UpdateSmoothedLogGain(
         TransitionSpeed,
         TransitionFallScale,
         dtMs,
+        MaxAPLBoostStrength,
         hasHistory,
         hasFreshSample,
         nextVel,
@@ -4176,7 +4188,10 @@ float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, flo
         p8 = GetPerceptualICtCpIntensityScRGB(tex2Dlod(SamplerBackBufferPoint, float4(xR,   yB,   0.0, 0.0)).rgb, scrgbScale);
     }
 
-    return ApplyNeuralSharpenFromTapsCore(origColor, p0, p1, p2, p3, p4, p5, p6, p7, p8, inputMode, sharpenIntensity, appliedDeltaPQ);
+    float localDeltaPQ = 0.0;
+    float3 res = ApplyNeuralSharpenFromTapsCore(origColor, p0, p1, p2, p3, p4, p5, p6, p7, p8, inputMode, sharpenIntensity, localDeltaPQ);
+    appliedDeltaPQ = localDeltaPQ;
+    return res;
 }
 #endif
 
@@ -4224,7 +4239,7 @@ void VS_MainPass(
     float fastMaxNits = min(sourceKneeNits, cpMaxNits);
     float safeFastMaxNits = (fastMaxNits < 9999.0) ? (fastMaxNits * 0.999) : 10000.0;
     float fastLutMaxPQ = (safeFastMaxNits < 9999.0) ? NitsToPQ(safeFastMaxNits) : 1.0;
-    float fastScrgbMaxNits = min(safeFastMaxNits, 999.0);
+    float fastScrgbMaxNits = safeFastMaxNits;
 
     float effectiveSharpenIntensity = 0.0;
 #if HDR_PIPELINE_COMPILED
@@ -4260,8 +4275,7 @@ void VS_MainPass(
             || (boostActive && aplData.a > 1e-6)
             || (effectiveSharpenIntensity > 0.0001)
             || IsNearBlackLiftActive()
-            || EnableSplitScreenCompare
-            || EnableHighlightClippingView;
+            || EnableSplitScreenCompare;
 #if ENABLE_APL_GRAPH
         needsMainPass = needsMainPass || ShowAPLGraph;
 #endif
@@ -4356,22 +4370,6 @@ float4 RunMainPass(
                         ? LinearToPQBT2100(saturate(250.0 / 10000.0))
                         : (250.0 / max(SIGNAL_REFERENCE_NITS, 1.0));
                     finalColor = divScalar.xxx;
-                }
-            }
-
-            if (EnableHighlightClippingView)
-            {
-                float clipLimit = max(BoostRollOff, 100.0);
-                if (inputMode == APL_MODE_PQ)
-                {
-                    if (Max3(saturate(finalColor)) > NitsToPQ(clipLimit))
-                        finalColor = LinearToPQBT2100(saturate(float3(300.0, 0.0, 300.0) / 10000.0));
-                }
-                else
-                {
-                    float3 chkNits = ConvertScRGBRec709ToRec2020(finalColor) * max(SIGNAL_REFERENCE_NITS, 1.0);
-                    if (Max3(chkNits) > clipLimit)
-                        finalColor = float3(300.0, 0.0, 300.0) / max(SIGNAL_REFERENCE_NITS, 1.0);
                 }
             }
 
