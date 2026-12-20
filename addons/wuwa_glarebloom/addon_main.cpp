@@ -81,7 +81,7 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
     "Native DX12 WuWa Eye-Glare Patch and Optional 5-Mip HDR Glow with RenoDX Sync.";
 #endif
 
-namespace {
+namespace wuwa_glare_internal {
 
 constexpr const char *kConfigSection = "WuWa_GlareBloom";
 #if WUWA_INCLUDE_EOTF
@@ -524,10 +524,13 @@ struct RootDescEntry {
 
 struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
     bool tracked_from_reset = false;
+    uint8_t cl_direct_state = 0; // 0=unknown, 1=non-direct, 2=direct (immutable per D3D12 command list)
 
     std::array<resource_view, kMaxTrackedRTVs> curr_rtvs{};
+    std::array<uint64_t, kMaxTrackedRTVs>      curr_rtv_res{};
     uint32_t curr_rtv_count = 0;
     resource_view curr_dsv{ 0 };
+    uint64_t curr_dsv_res = 0;
     resource curr_res0{ 0 };
     format curr_rtv_fmt = format::unknown;
     bool rtv_is_fullres_color = false;
@@ -537,8 +540,10 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
     pipeline rt_pipeline{ 0 };
     pipeline_stage last_bound_stage = static_cast<pipeline_stage>(0);
 
-    pipeline cached_pipe_checked{ 0 };
-    uint8_t  cached_pipe_flags = 0; // bit 0=blended, 1=UI hash, 2=Output hash, 3=Compute PSO
+    static constexpr uint32_t kLocalCacheSlots = 8;
+    std::array<uint64_t, kLocalCacheSlots> pipe_cache_key{};
+    std::array<uint8_t, kLocalCacheSlots>  pipe_cache_flags{}; // bit 0=blended, 1=UI hash, 2=Output hash, 3=Compute PSO
+    uint64_t pipe_cache_epoch = 0;
 
     bool     pending_post_tonemap = false;
     resource pending_tonemap_res{ 0 };
@@ -571,6 +576,11 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
     uint32_t comp_root_desc_count = 0;
 
 #if WUWA_INCLUDE_EOTF
+    std::array<uint64_t, kLocalCacheSlots> view_cache_key{};
+    std::array<uint64_t, kLocalCacheSlots> view_cache_res{};
+    std::array<uint8_t, kLocalCacheSlots>  view_cache_hdr{};
+    uint64_t view_cache_epoch = 0;
+
     std::array<uint64_t, 8> written_fullres_in_cmd{};
     uint32_t written_fullres_count = 0;
     std::array<uint64_t, 8> rtv_written_fullres_in_cmd{};
@@ -638,6 +648,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         tracked_from_reset = active_now;
         curr_rtv_count = 0;
         curr_dsv = { 0 };
+        curr_dsv_res = 0;
         curr_res0 = { 0 };
         curr_rtv_fmt = format::unknown;
         rtv_is_fullres_color = false;
@@ -645,8 +656,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         comp_pipeline = { 0 };
         rt_pipeline = { 0 };
         last_bound_stage = static_cast<pipeline_stage>(0);
-        cached_pipe_checked = { 0 };
-        cached_pipe_flags = 0;
+        pipe_cache_epoch = 0;
         pending_post_tonemap = false;
         pending_tonemap_res = { 0 };
         pending_tonemap_fmt = format::unknown;
@@ -660,6 +670,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
         comp_const_count = 0;
         comp_root_desc_count = 0;
 #if WUWA_INCLUDE_EOTF
+        view_cache_epoch = 0;
         written_fullres_count = 0;
         rtv_written_fullres_count = 0;
         transitioned_fullres_count = 0;
@@ -696,6 +707,7 @@ std::atomic<bool> g_pause_eotf_for_standalone_addon{ false };
 std::atomic<bool> g_eotf_active_fast{ true };
 std::atomic<int>  g_eotf_hook_timing_fast{ 0 };
 std::atomic<bool> g_ran_pre_ui_eotf_this_frame{ false };
+std::atomic<bool> g_ran_fp16_preui_eotf_this_frame{ false };
 std::atomic<int>  g_preui_eotf_idle_presents{ 0 };
 std::atomic<bool> g_need_postui_hud_measure{ false };
 std::atomic<bool> g_hud_apl_cleared{ true };
@@ -714,6 +726,7 @@ std::unordered_set<uint64_t> g_blended_pipelines;
 std::unordered_set<uint64_t> g_ui_hash_pipelines;
 std::unordered_set<uint64_t> g_output_hash_pipelines;
 std::unordered_set<uint64_t> g_compute_pipelines;
+std::atomic<uint64_t>        g_pipe_cache_epoch{ 1 };
 
 std::shared_mutex                             g_native_bloom_mutex;
 std::unordered_map<uint64_t, NativeBloomClones> g_native_bloom_psos;
@@ -820,7 +833,12 @@ inline bool TrackingActive() {
     if (t_in_addon_dispatch || YieldedToUnified())
         return false;
 #if WUWA_INCLUDE_EOTF
-    return g_bloom_active_fast.load(std::memory_order_acquire) || !EotfPausedForStandalone();
+    if (g_bloom_active_fast.load(std::memory_order_acquire))
+        return true;
+    if (!EotfActive())
+        return false;
+    const int timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
+    return (timing == 0 || timing == 2);
 #else
     return g_bloom_active_fast.load(std::memory_order_acquire);
 #endif
@@ -2001,9 +2019,14 @@ struct FullResInfo {
     uint32_t height = 0;
     format   fmt = format::unknown;
 };
-std::unordered_map<uint64_t, FullResInfo> g_fullres_resources;
-std::unordered_map<uint64_t, uint64_t>    g_rtv_to_res;
-std::unordered_set<uint64_t>              g_swapchain_backbuffers;
+struct CachedViewInfo {
+    uint64_t res = 0;
+    bool     is_hdr_2d = false;
+};
+std::unordered_map<uint64_t, FullResInfo>    g_fullres_resources;
+std::unordered_map<uint64_t, CachedViewInfo> g_rtv_to_res;
+std::unordered_set<uint64_t>                 g_swapchain_backbuffers;
+std::atomic<uint64_t>                        g_view_cache_epoch{ 1 };
 
 struct CandidateScore {
     uint64_t last_frame      = 0;
@@ -2016,18 +2039,59 @@ struct CandidateScore {
 struct DerivedReplayTarget {
     resource       res{ 0 };
     resource_usage state = resource_usage::copy_dest;
+    resource_usage first_barrier_state = resource_usage::undefined;
+    uint16_t       barrier_count = 0;
+    uint64_t       snapshot_key = 0;
+    bool           full_copy = false;
+    uint8_t        prune_reason = 0; // 0=none, 1=consumed_before_handoff, 2=mid_pass_ui_scratch
+};
+
+struct HudlessLeafDiag {
+    uint64_t       res = 0;
+    uint64_t       snap = 0;
+    uint32_t       fmt = 0;
+    uint32_t       usage = 0;
+    uint32_t       state = 0;
+    uint32_t       first_state = 0;
+    uint16_t       barriers = 0;
+    uint8_t        full_copy = 0;
+    uint8_t        uav_cap = 0;
+    uint8_t        srv_cap = 0;
+    uint8_t        path = 0; // 0=skip, 1=uav, 2=srv_out, 3=copy_in, 4=dma
+};
+
+struct HudlessReplayStats {
+    uint32_t uav_dispatches = 0;
+    uint32_t srv_out_dispatches = 0;
+    uint32_t copy_in_dispatches = 0;
+    uint32_t dma_copies = 0;
+    uint32_t bilateral_runs = 0;
+    uint32_t pruned_consumed = 0;
+    bool     main_used_uav = false;
+    uint32_t leaf_count = 0;
+    HudlessLeafDiag leaves[8]{};
 };
 
 struct ProxyDetectorState {
     static constexpr size_t kMaxProxyRingBuffers = 8;
+    static constexpr size_t kMaxFastDerived = 8;
+    static constexpr size_t kMaxFastBoosted = 16;
 
     struct DerivedCopyTarget {
         uint64_t       res = 0;
         command_list  *recorded_cmd = nullptr;
         resource_usage last_state = resource_usage::copy_dest;
+        resource_usage first_barrier_state = resource_usage::undefined;
         bool           state_from_barrier = false;
         bool           is_leaf = true;
         bool           boosted_this_frame = false;
+        bool           seen_read_state = false;
+        bool           consumed_or_overwritten = false;
+        uint16_t       barrier_count = 0;
+        uint32_t       read_handoff_idx = 0;
+        uint32_t       read_write_epoch = 0;
+        uint64_t       snapshot_key = 0;
+        bool           full_copy = false;
     };
 
     std::mutex mutex;
@@ -2037,14 +2101,20 @@ struct ProxyDetectorState {
     std::unordered_set<uint64_t> transitioned_this_frame;
     std::unordered_set<uint64_t> executed_transitions_this_frame;
     std::unordered_set<uint64_t> disqualified_this_frame;
+    std::unordered_set<uint64_t> known_midframe_resources;
     std::unordered_set<uint64_t> locked_ring;
     format locked_ring_fmt     = format::unknown;
     bool   locked_ring_rtv_only = false;
+    bool   seen_execute_cmd_list = false;
     // Per-resource boost taint (res_handle -> present_seq when boosted/copied-from-boosted).
     // Prevents Streamline 2x/3x/4x FG staging copies or extra non-RTV handoffs from double-boosting
     // native frames across generated-frame OnPresent ticks.
     std::unordered_map<uint64_t, uint64_t> boosted_resources;
     std::atomic<bool> has_boosted_resources{ false };
+    std::atomic<uint32_t> boosted_seq{ 0 };
+    std::atomic<uint32_t> boosted_count_fast{ 0 };
+    std::atomic<bool>     boosted_fast_overflow{ false };
+    std::array<std::atomic<uint64_t>, kMaxFastBoosted> boosted_handles_fast{};
     std::atomic<bool> has_transitioned_this_frame{ false };
     std::atomic<bool> has_executed_transitions{ false };
     bool boosted_this_native_frame = false;
@@ -2056,36 +2126,135 @@ struct ProxyDetectorState {
     //   - Automatic (Before Frame Gen) boosts on final Post-UI handoff + replays LUT onto HUDLess copies
     //   - Before HUD (3D World Only) boosts at Handoff #1 (exact PQ Pre-HUD) + measures Post-UI HUD APL at Handoff #N
     uint64_t active_native_ring_res = 0;
+    std::atomic<uint64_t> active_native_ring_res_fast{ 0 };
+    std::atomic<uint32_t> active_native_write_epoch{ 0 };
     uint32_t active_native_handoff_idx = 0;
-    uint64_t active_native_last_present_seq = 0;
+    uint64_t active_native_last_frame_id = 0;
     uint64_t active_native_last_ms = 0;
     bool     active_native_boosted = false;
     uint32_t learned_handoffs_per_frame = 1;
     uint32_t stable_lower_handoff_frames = 0;
+    uint32_t stable_higher_handoff_frames = 0;
+    bool     has_demoted_handoffs = false;
+    bool     seen_multi_handoff = false;
     std::unordered_map<uint64_t, std::vector<DerivedCopyTarget>> pending_derived_copies;
     std::unordered_map<uint64_t, uint64_t> derived_to_root;
     std::atomic<bool> has_derived_copies{ false };
+    std::atomic<uint32_t> derived_seq{ 0 };
+    std::atomic<uint32_t> derived_count_fast{ 0 };
+    std::atomic<bool>     derived_fast_overflow{ false };
+    std::array<std::atomic<uint64_t>, kMaxFastDerived> derived_handles_fast{};
     std::atomic<bool> ring_owns_preui_eotf{ false };
+
+    void RefreshBoostedFastLocked() {
+        boosted_seq.fetch_add(1, std::memory_order_release);
+        uint32_t n = 0;
+        bool overflow = false;
+        for (const auto &kv : boosted_resources) {
+            if (n < kMaxFastBoosted) {
+                boosted_handles_fast[n++].store(kv.first, std::memory_order_relaxed);
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        boosted_fast_overflow.store(overflow, std::memory_order_relaxed);
+        boosted_count_fast.store(n, std::memory_order_relaxed);
+        has_boosted_resources.store(!boosted_resources.empty(), std::memory_order_relaxed);
+        boosted_seq.fetch_add(1, std::memory_order_release);
+    }
+
+    void RefreshDerivedFastLocked() {
+        derived_seq.fetch_add(1, std::memory_order_release);
+        uint32_t n = 0;
+        bool overflow = false;
+        for (const auto &kv : derived_to_root) {
+            if (n < kMaxFastDerived) {
+                derived_handles_fast[n++].store(kv.first, std::memory_order_relaxed);
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        derived_fast_overflow.store(overflow, std::memory_order_relaxed);
+        derived_count_fast.store(n, std::memory_order_relaxed);
+        has_derived_copies.store(!derived_to_root.empty(), std::memory_order_relaxed);
+        derived_seq.fetch_add(1, std::memory_order_release);
+    }
+
+    void SetActiveNativeRingResLocked(uint64_t rh) {
+        active_native_ring_res = rh;
+        active_native_ring_res_fast.store(rh, std::memory_order_release);
+        active_native_write_epoch.store(0, std::memory_order_release);
+    }
+
+    bool MayBeBoostedFast(uint64_t h) const {
+        if (!h || !has_boosted_resources.load(std::memory_order_relaxed))
+            return false;
+        const uint32_t s1 = boosted_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0 || boosted_fast_overflow.load(std::memory_order_relaxed))
+            return true;
+        const uint32_t n = boosted_count_fast.load(std::memory_order_relaxed);
+        bool found = false;
+        for (uint32_t i = 0; i < n && i < kMaxFastBoosted; ++i) {
+            if (boosted_handles_fast[i].load(std::memory_order_relaxed) == h) {
+                found = true;
+                break;
+            }
+        }
+        const uint32_t s2 = boosted_seq.load(std::memory_order_acquire);
+        return found || (s1 != s2);
+    }
+
+    bool MayBeDerivedFast(uint64_t h) const {
+        if (!h || !has_derived_copies.load(std::memory_order_relaxed))
+            return false;
+        const uint32_t s1 = derived_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0 || derived_fast_overflow.load(std::memory_order_relaxed))
+            return true;
+        const uint32_t n = derived_count_fast.load(std::memory_order_relaxed);
+        bool found = false;
+        for (uint32_t i = 0; i < n && i < kMaxFastDerived; ++i) {
+            if (derived_handles_fast[i].load(std::memory_order_relaxed) == h) {
+                found = true;
+                break;
+            }
+        }
+        const uint32_t s2 = derived_seq.load(std::memory_order_acquire);
+        return found || (s1 != s2);
+    }
 };
 
 ProxyDetectorState g_det;
 
+void UpdateRingOwnsPreUiEotfLocked() {
+    if (g_det.learned_handoffs_per_frame >= 2u)
+        g_det.seen_multi_handoff = true;
+    // Once a DLSS-FG multi-handoff proxy ring is active, keep ring ownership latched across
+    // menu handoff demotions (3 -> 1) so ExecutePreUIPasses does not hijack a hidden 3D scene
+    // behind 1/1 menus and block BeforeHud2dMenuBoost.
+    g_det.ring_owns_preui_eotf.store(
+        !g_det.locked_ring.empty() && (g_det.learned_handoffs_per_frame >= 2u || g_det.seen_multi_handoff),
+        std::memory_order_release);
+}
+
 void ResetMultiHandoffLocked(bool keep_learned = false) {
-    g_det.active_native_ring_res = 0;
+    g_det.SetActiveNativeRingResLocked(0);
     g_det.active_native_handoff_idx = 0;
-    g_det.active_native_last_present_seq = 0;
+    g_det.active_native_last_frame_id = 0;
     g_det.active_native_last_ms = 0;
     g_det.active_native_boosted = false;
     if (!keep_learned) {
         g_det.learned_handoffs_per_frame = 1;
         g_det.stable_lower_handoff_frames = 0;
+        g_det.stable_higher_handoff_frames = 0;
+        g_det.has_demoted_handoffs = false;
+        g_det.seen_multi_handoff = false;
     }
     g_det.pending_derived_copies.clear();
     g_det.derived_to_root.clear();
-    g_det.has_derived_copies.store(false, std::memory_order_relaxed);
-    g_det.ring_owns_preui_eotf.store(
-        !g_det.locked_ring.empty() && g_det.learned_handoffs_per_frame >= 2u,
-        std::memory_order_release);
+    g_det.RefreshDerivedFastLocked();
+    UpdateRingOwnsPreUiEotfLocked();
 }
 std::atomic<uint64_t> g_diag_log_until_ms{ 0 };
 
@@ -2476,14 +2645,22 @@ void DispatchEotfStage(command_list *cmd, const EotfStageGpu &st, const EotfAddo
     cmd->dispatch(dx, dy, dz);
 }
 
-void DisqualifyEarlierLocked(uint64_t earlier) {
+void DisqualifyEarlierLocked(uint64_t earlier, bool allow_permanent_midframe) {
     g_det.disqualified_this_frame.insert(earlier);
+    const bool was_locked = (g_det.locked_ring.erase(earlier) > 0);
+    if (allow_permanent_midframe && !was_locked)
+        g_det.known_midframe_resources.insert(earlier);
     g_det.candidates.erase(earlier);
-    if (g_det.locked_ring.erase(earlier) > 0) {
-        g_det.locked_ring.clear();
-        g_det.locked_ring_fmt = format::unknown;
-        g_det.locked_ring_rtv_only = false;
-        ResetMultiHandoffLocked(false);
+    if (was_locked) {
+        if (g_det.locked_ring.empty()) {
+            g_det.locked_ring_fmt = format::unknown;
+            g_det.locked_ring_rtv_only = false;
+            ResetMultiHandoffLocked(false);
+        } else {
+            if (g_det.active_native_ring_res == earlier)
+                ResetMultiHandoffLocked(true);
+            UpdateRingOwnsPreUiEotfLocked();
+        }
     }
 }
 
@@ -2494,15 +2671,15 @@ void NoteFullResActivityLocked(uint64_t active_res) {
     // R_earlier was mid-frame only — disqualify it immediately.
     for (auto it = g_det.transitioned_this_frame.begin(); it != g_det.transitioned_this_frame.end();) {
         if (*it != active_res) {
-            DisqualifyEarlierLocked(*it);
+            DisqualifyEarlierLocked(*it, /*allow_permanent_midframe=*/false);
             it = g_det.transitioned_this_frame.erase(it);
         } else {
             ++it;
         }
     }
     for (auto it = g_det.executed_transitions_this_frame.begin(); it != g_det.executed_transitions_this_frame.end();) {
-        if (*it != active_res) {
-            DisqualifyEarlierLocked(*it);
+        if (*it != active_res && g_det.locked_ring.find(*it) == g_det.locked_ring.end()) {
+            DisqualifyEarlierLocked(*it, /*allow_permanent_midframe=*/false);
             it = g_det.executed_transitions_this_frame.erase(it);
         } else {
             ++it;
@@ -2512,6 +2689,8 @@ void NoteFullResActivityLocked(uint64_t active_res) {
 
 void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
     if (!res_handle || EotfPausedForStandalone()) return;
+    const int eotf_timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
+    if (eotf_timing == 1 || !EotfActive()) return;
     {
         std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
         if (g_swapchain_backbuffers.find(res_handle) != g_swapchain_backbuffers.end())
@@ -2526,14 +2705,15 @@ void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
             !IsSwapchainHdrFormat(it->second.fmt))
             return;
     }
-    if (g_det.has_boosted_resources.load(std::memory_order_relaxed)) {
+    const uint64_t active_ring = g_det.active_native_ring_res_fast.load(std::memory_order_relaxed);
+    if (res_handle != active_ring && g_det.MayBeBoostedFast(res_handle)) {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
         auto bit = g_det.boosted_resources.find(res_handle);
         if (bit != g_det.boosted_resources.end() &&
             res_handle != g_det.active_native_ring_res &&
             g_det.present_seq > bit->second) {
             g_det.boosted_resources.erase(bit);
-            g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+            g_det.RefreshBoostedFastLocked();
         }
     }
     if (tr) {
@@ -2550,14 +2730,18 @@ void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
         }
         if (!has_earlier) return;
         std::lock_guard<std::mutex> dlock(g_det.mutex);
+        uint32_t write_idx = 0;
         for (uint32_t i = 0; i < tr->transitioned_fullres_count; ++i) {
             const uint64_t earlier = tr->transitioned_fullres_in_cmd[i];
             if (earlier != res_handle) {
-                DisqualifyEarlierLocked(earlier);
+                DisqualifyEarlierLocked(earlier, /*allow_permanent_midframe=*/true);
                 g_det.transitioned_this_frame.erase(earlier);
                 g_det.executed_transitions_this_frame.erase(earlier);
+            } else {
+                tr->transitioned_fullres_in_cmd[write_idx++] = earlier;
             }
         }
+        tr->transitioned_fullres_count = write_idx;
         return;
     }
 
@@ -2568,9 +2752,37 @@ void RecordFullResRtvDraw(CmdTrack *tr, uint64_t res_handle) {
     NoteFullResActivityLocked(res_handle);
 }
 
-void RecordFullResCopyWrite(command_list *cmd, CmdTrack *tr, uint64_t source_handle, uint64_t dest_handle) {
+inline bool IsFullSubresourceCopy(const subresource_box *src_box, const subresource_box *dst_box,
+                                  uint32_t src_subresource, uint32_t dst_subresource,
+                                  uint32_t w, uint32_t h) {
+    if (src_subresource != 0u || dst_subresource != 0u || w == 0u || h == 0u)
+        return false;
+    if (src_box != nullptr) {
+        if (src_box->left != 0u || src_box->top != 0u || src_box->front != 0u ||
+            src_box->right != w || src_box->bottom != h ||
+            (src_box->back != 0u && src_box->back != 1u))
+            return false;
+    }
+    if (dst_box != nullptr) {
+        if (dst_box->left != 0u || dst_box->top != 0u || dst_box->front != 0u)
+            return false;
+        if ((dst_box->right != 0u && dst_box->right != w) ||
+            (dst_box->bottom != 0u && dst_box->bottom != h) ||
+            (dst_box->back != 0u && dst_box->back != 1u))
+            return false;
+    }
+    return true;
+}
+
+void RecordFullResCopyWrite(command_list *cmd, CmdTrack *tr, uint64_t source_handle, uint64_t dest_handle,
+                            const subresource_box *src_box = nullptr, const subresource_box *dst_box = nullptr,
+                            uint32_t src_subresource = 0u, uint32_t dst_subresource = 0u) {
     if (!dest_handle || EotfPausedForStandalone()) return;
+    const int eotf_timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
+    if (eotf_timing == 1 || !EotfActive()) return;
     bool dest_fullres = false;
+    uint32_t copy_bw = 0;
+    uint32_t copy_bh = 0;
     {
         std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
         if (g_swapchain_backbuffers.find(dest_handle) != g_swapchain_backbuffers.end())
@@ -2583,98 +2795,141 @@ void RecordFullResCopyWrite(command_list *cmd, CmdTrack *tr, uint64_t source_han
             dest_fullres = (bw != 0 && bh != 0 && bbf != format::unknown &&
                             it->second.width == bw && it->second.height == bh &&
                             IsSwapchainHdrFormat(it->second.fmt));
+            copy_bw = bw;
+            copy_bh = bh;
         }
     }
     if (!dest_fullres) return;
+    if (dest_handle == g_det.active_native_ring_res_fast.load(std::memory_order_relaxed)) {
+        g_det.active_native_write_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool is_full_copy = IsFullSubresourceCopy(src_box, dst_box, src_subresource, dst_subresource, copy_bw, copy_bh);
 
     if (source_handle != 0) {
-        bool tainted = false;
-        bool tracked_derived = false;
-        uint64_t derived_root = 0;
-        {
-            std::lock_guard<std::mutex> dlock(g_det.mutex);
-            if (g_det.boosted_resources.find(source_handle) != g_det.boosted_resources.end()) {
-                g_det.boosted_resources[dest_handle] = g_det.present_seq;
-                g_det.has_boosted_resources.store(true, std::memory_order_relaxed);
-                g_det.disqualified_this_frame.insert(dest_handle);
-                g_det.candidates.erase(dest_handle);
-                g_det.locked_ring.erase(dest_handle);
-                if (g_det.locked_ring.empty()) {
-                    g_det.locked_ring_fmt = format::unknown;
-                    g_det.locked_ring_rtv_only = false;
-                    ResetMultiHandoffLocked(false);
-                }
-                tainted = true;
-            } else if (!g_det.active_native_boosted && g_det.active_native_ring_res != 0 &&
-                       g_det.learned_handoffs_per_frame >= 2u) {
-                if (source_handle == g_det.active_native_ring_res) {
-                    derived_root = source_handle;
-                } else {
-                    auto dit = g_det.derived_to_root.find(source_handle);
-                    if (dit != g_det.derived_to_root.end() && dit->second == g_det.active_native_ring_res)
-                        derived_root = dit->second;
-                }
-                if (derived_root != 0 && dest_handle != derived_root) {
-                    // Fresh unboosted pixels are overwriting dest_handle (e.g. persistent Streamline HUDLess staging):
-                    // clear any prior-frame boost taint on dest_handle so downstream 2-hop copies (s_tmp -> hudless[pi])
-                    // are tracked as unboosted HUDless leaves rather than skipped as stale tainted copies.
-                    if (g_det.boosted_resources.erase(dest_handle) > 0)
-                        g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+        const bool may_taint = g_det.MayBeBoostedFast(source_handle);
+        const bool may_derive = (eotf_timing == 0) &&
+            (source_handle == g_det.active_native_ring_res_fast.load(std::memory_order_relaxed) ||
+             g_det.MayBeDerivedFast(source_handle));
+        if (may_taint || may_derive) {
+            bool tainted = false;
+            bool tracked_derived = false;
+            uint64_t derived_root = 0;
+            uint64_t diag_snap_key = 0;
+            bool diag_copy_is_full = false;
+            {
+                std::lock_guard<std::mutex> dlock(g_det.mutex);
+                if (g_det.boosted_resources.find(source_handle) != g_det.boosted_resources.end()) {
+                    g_det.boosted_resources[dest_handle] = g_det.present_seq;
+                    g_det.RefreshBoostedFastLocked();
                     g_det.disqualified_this_frame.insert(dest_handle);
                     g_det.candidates.erase(dest_handle);
                     g_det.locked_ring.erase(dest_handle);
-                    auto &vec = g_det.pending_derived_copies[derived_root];
-                    if (source_handle != derived_root) {
+                    if (g_det.locked_ring.empty()) {
+                        g_det.locked_ring_fmt = format::unknown;
+                        g_det.locked_ring_rtv_only = false;
+                        ResetMultiHandoffLocked(false);
+                    }
+                    tainted = true;
+                } else if (eotf_timing == 0 && !g_det.active_native_boosted && g_det.active_native_ring_res != 0 &&
+                           g_det.learned_handoffs_per_frame >= 2u) {
+                    uint64_t snap_key = 0;
+                    bool copy_is_full = is_full_copy;
+                    if (source_handle == g_det.active_native_ring_res) {
+                        derived_root = source_handle;
+                        snap_key = (static_cast<uint64_t>(g_det.active_native_handoff_idx) << 32) |
+                                   static_cast<uint64_t>(g_det.active_native_write_epoch.load(std::memory_order_acquire));
+                        if (snap_key == 0) snap_key = 1ull;
+                    } else {
+                        auto dit = g_det.derived_to_root.find(source_handle);
+                        if (dit != g_det.derived_to_root.end() && dit->second == g_det.active_native_ring_res) {
+                            derived_root = dit->second;
+                            auto pit = g_det.pending_derived_copies.find(derived_root);
+                            if (pit != g_det.pending_derived_copies.end()) {
+                                for (const auto &st : pit->second) {
+                                    if (st.res == source_handle) {
+                                        snap_key = st.snapshot_key;
+                                        copy_is_full = copy_is_full && st.full_copy;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (derived_root != 0 && dest_handle != derived_root) {
+                        // Fresh unboosted pixels are overwriting dest_handle (e.g. persistent Streamline HUDLess staging):
+                        // clear any prior-frame boost taint on dest_handle so downstream 2-hop copies (s_tmp -> hudless[pi])
+                        // are tracked as unboosted HUDless leaves rather than skipped as stale tainted copies.
+                        if (g_det.boosted_resources.erase(dest_handle) > 0)
+                            g_det.RefreshBoostedFastLocked();
+                        g_det.disqualified_this_frame.insert(dest_handle);
+                        g_det.candidates.erase(dest_handle);
+                        g_det.locked_ring.erase(dest_handle);
+                        auto &vec = g_det.pending_derived_copies[derived_root];
+                        if (source_handle != derived_root) {
+                            for (auto &t : vec) {
+                                if (t.res == source_handle)
+                                    t.is_leaf = false;
+                            }
+                        }
+                        bool updated = false;
                         for (auto &t : vec) {
-                            if (t.res == source_handle)
-                                t.is_leaf = false;
+                            if (t.res == dest_handle) {
+                                t.recorded_cmd = cmd;
+                                t.last_state = resource_usage::copy_dest;
+                                t.first_barrier_state = resource_usage::undefined;
+                                t.state_from_barrier = false;
+                                t.is_leaf = true;
+                                t.boosted_this_frame = false;
+                                t.seen_read_state = false;
+                                t.consumed_or_overwritten = false;
+                                t.barrier_count = 0;
+                                t.read_handoff_idx = 0;
+                                t.read_write_epoch = 0;
+                                t.snapshot_key = snap_key;
+                                t.full_copy = copy_is_full;
+                                updated = true;
+                                break;
+                            }
                         }
-                    }
-                    bool updated = false;
-                    for (auto &t : vec) {
-                        if (t.res == dest_handle) {
-                            t.recorded_cmd = cmd;
-                            t.last_state = resource_usage::copy_dest;
-                            t.state_from_barrier = false;
-                            t.is_leaf = true;
-                            t.boosted_this_frame = false;
-                            updated = true;
-                            break;
+                        if (!updated && vec.size() < 8u) {
+                            vec.push_back(ProxyDetectorState::DerivedCopyTarget{
+                                dest_handle, cmd, resource_usage::copy_dest, resource_usage::undefined,
+                                false, true, false, false, false, 0, 0, 0, snap_key, copy_is_full
+                            });
                         }
+                        g_det.derived_to_root[dest_handle] = derived_root;
+                        g_det.RefreshDerivedFastLocked();
+                        tracked_derived = true;
+                        diag_snap_key = snap_key;
+                        diag_copy_is_full = copy_is_full;
                     }
-                    if (!updated && vec.size() < 8u) {
-                        vec.push_back(ProxyDetectorState::DerivedCopyTarget{
-                            dest_handle, cmd, resource_usage::copy_dest, false, true, false
-                        });
-                    }
-                    g_det.derived_to_root[dest_handle] = derived_root;
-                    g_det.has_derived_copies.store(true, std::memory_order_relaxed);
-                    tracked_derived = true;
                 }
             }
-        }
-        if (tainted) {
-            if (IsEotfDiagLogActive()) {
-                char msg[192] = {};
-                std::snprintf(msg, sizeof(msg),
-                    "WuWa_GlareBloom_EOTF [diag]: Copy taint propagated src=0x%llX -> dst=0x%llX (blocked double-boost)",
-                    static_cast<unsigned long long>(source_handle),
-                    static_cast<unsigned long long>(dest_handle));
-                reshade::log::message(reshade::log::level::info, msg);
+            if (tainted) {
+                if (IsEotfDiagLogActive()) {
+                    char msg[192] = {};
+                    std::snprintf(msg, sizeof(msg),
+                        "WuWa_GlareBloom_EOTF [diag]: Copy taint propagated src=0x%llX -> dst=0x%llX (blocked double-boost)",
+                        static_cast<unsigned long long>(source_handle),
+                        static_cast<unsigned long long>(dest_handle));
+                    reshade::log::message(reshade::log::level::info, msg);
+                }
+                return;
             }
-            return;
-        }
-        if (tracked_derived) {
-            if (IsEotfDiagLogActive()) {
-                char msg[192] = {};
-                std::snprintf(msg, sizeof(msg),
-                    "WuWa_GlareBloom_EOTF [diag]: Tracked pre-final HUDless copy src=0x%llX -> dst=0x%llX (root=0x%llX)",
-                    static_cast<unsigned long long>(source_handle),
-                    static_cast<unsigned long long>(dest_handle),
-                    static_cast<unsigned long long>(derived_root));
-                reshade::log::message(reshade::log::level::info, msg);
+            if (tracked_derived) {
+                if (IsEotfDiagLogActive()) {
+                    char msg[224] = {};
+                    std::snprintf(msg, sizeof(msg),
+                        "WuWa_GlareBloom_EOTF [diag]: Tracked pre-final HUDless copy src=0x%llX -> dst=0x%llX (root=0x%llX full=%d snap=0x%llX)",
+                        static_cast<unsigned long long>(source_handle),
+                        static_cast<unsigned long long>(dest_handle),
+                        static_cast<unsigned long long>(derived_root),
+                        diag_copy_is_full ? 1 : 0,
+                        static_cast<unsigned long long>(diag_snap_key));
+                    reshade::log::message(reshade::log::level::info, msg);
+                }
+                return;
             }
-            return;
         }
     }
 
@@ -2682,30 +2937,66 @@ void RecordFullResCopyWrite(command_list *cmd, CmdTrack *tr, uint64_t source_han
         tr->MarkWritten(dest_handle);
 }
 
-uint64_t ResolveViewToRes(device *dev, resource_view view) {
-    if (!view.handle) return 0;
+CachedViewInfo ResolveViewInfo(device *dev, resource_view view, CmdTrack *tr = nullptr) {
+    if (!view.handle) return {};
+    const uint64_t vepoch = g_view_cache_epoch.load(std::memory_order_acquire);
+    const uint32_t vslot = static_cast<uint32_t>((view.handle ^ (view.handle >> 6) ^ (view.handle >> 13)) & (CmdTrack::kLocalCacheSlots - 1u));
+    if (tr) {
+        if (tr->view_cache_epoch == vepoch) {
+            if (tr->view_cache_key[vslot] == view.handle)
+                return CachedViewInfo{ tr->view_cache_res[vslot], tr->view_cache_hdr[vslot] != 0 };
+        } else {
+            tr->view_cache_key.fill(0);
+            tr->view_cache_epoch = vepoch;
+        }
+    }
     {
         std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
         auto it = g_rtv_to_res.find(view.handle);
-        if (it != g_rtv_to_res.end()) return it->second;
+        if (it != g_rtv_to_res.end()) {
+            if (tr) {
+                tr->view_cache_key[vslot] = view.handle;
+                tr->view_cache_res[vslot] = it->second.res;
+                tr->view_cache_hdr[vslot] = it->second.is_hdr_2d ? 1u : 0u;
+            }
+            return it->second;
+        }
     }
-    if (!IsD3D12Device(dev)) return 0;
+    if (!IsD3D12Device(dev)) return {};
     const resource res = dev->get_resource_from_view(view);
-    if (!res.handle) return 0;
+    if (!res.handle) return {};
     const resource_desc desc = dev->get_resource_desc(res);
+    bool is_hdr_2d = false;
     if (desc.type == resource_type::texture_2d && IsSwapchainHdrFormat(desc.texture.format)) {
         bool is_internal = false;
         {
             std::lock_guard<std::mutex> glock(g_gpu_mutex);
             is_internal = IsOwnInternalTextureHandleLocked(res.handle);
         }
-        if (is_internal) return 0;
-        std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
-        g_fullres_resources[res.handle] = { desc.texture.width, desc.texture.height, desc.texture.format };
-        g_rtv_to_res[view.handle] = res.handle;
-        return res.handle;
+        is_hdr_2d = !is_internal;
     }
-    return 0;
+    const CachedViewInfo info{ res.handle, is_hdr_2d };
+    {
+        std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
+        if (is_hdr_2d)
+            g_fullres_resources[res.handle] = { desc.texture.width, desc.texture.height, desc.texture.format };
+        if (g_rtv_to_res.size() >= 65536u) {
+            g_rtv_to_res.clear();
+            g_view_cache_epoch.fetch_add(1, std::memory_order_release);
+        }
+        g_rtv_to_res[view.handle] = info;
+    }
+    if (tr && tr->view_cache_epoch == g_view_cache_epoch.load(std::memory_order_acquire)) {
+        tr->view_cache_key[vslot] = view.handle;
+        tr->view_cache_res[vslot] = info.res;
+        tr->view_cache_hdr[vslot] = info.is_hdr_2d ? 1u : 0u;
+    }
+    return info;
+}
+
+uint64_t ResolveViewToRes(device *dev, resource_view view) {
+    const CachedViewInfo info = ResolveViewInfo(dev, view);
+    return info.is_hdr_2d ? info.res : 0ull;
 }
 
 void OnInitResource(device *dev, const resource_desc &desc, const subresource_data *, resource_usage, resource res) {
@@ -2729,10 +3020,17 @@ void OnDestroyResourceEotfCleanup(resource res) {
     {
         std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
         g_fullres_resources.erase(res.handle);
+        bool erased_any_view = false;
         for (auto it = g_rtv_to_res.begin(); it != g_rtv_to_res.end();) {
-            if (it->second == res.handle) it = g_rtv_to_res.erase(it);
-            else ++it;
+            if (it->second.res == res.handle) {
+                it = g_rtv_to_res.erase(it);
+                erased_any_view = true;
+            } else {
+                ++it;
+            }
         }
+        if (erased_any_view)
+            g_view_cache_epoch.fetch_add(1, std::memory_order_release);
     }
     std::lock_guard<std::mutex> dlock(g_det.mutex);
     g_det.candidates.erase(res.handle);
@@ -2754,24 +3052,30 @@ void OnDestroyResourceEotfCleanup(resource res) {
                     [&](const ProxyDetectorState::DerivedCopyTarget &t) { return t.res == res.handle; }), vec.end());
             }
             g_det.derived_to_root.erase(dit);
-            g_det.has_derived_copies.store(!g_det.derived_to_root.empty(), std::memory_order_relaxed);
+            g_det.RefreshDerivedFastLocked();
         }
     }
-    g_det.boosted_resources.erase(res.handle);
-    g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+    if (g_det.boosted_resources.erase(res.handle) > 0)
+        g_det.RefreshBoostedFastLocked();
     g_det.transitioned_this_frame.erase(res.handle);
     g_det.executed_transitions_this_frame.erase(res.handle);
     g_det.disqualified_this_frame.erase(res.handle);
+    g_det.known_midframe_resources.erase(res.handle);
 }
 
-void OnInitResourceView(device *dev, resource res, resource_usage, const resource_view_desc &, resource_view view) {
+void OnInitResourceView(device *dev, resource res, resource_usage usage, const resource_view_desc &, resource_view view) {
     if (t_in_addon_dispatch || !res.handle || !view.handle || !IsD3D12Device(dev)) return;
+    const bool is_rt_or_ds =
+        ((usage & (resource_usage::render_target | resource_usage::depth_stencil | resource_usage::depth_stencil_write)) != resource_usage::undefined);
     bool tracked = false;
+    bool had_existing_view = false;
     {
         std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
         tracked = (g_fullres_resources.find(res.handle) != g_fullres_resources.end());
+        if (!tracked && !is_rt_or_ds)
+            had_existing_view = (g_rtv_to_res.find(view.handle) != g_rtv_to_res.end());
     }
-    if (!tracked) {
+    if (!tracked && is_rt_or_ds) {
         const resource_desc desc = dev->get_resource_desc(res);
         if (desc.type == resource_type::texture_2d && desc.texture.width >= 640 &&
             desc.texture.height >= 360 && IsSwapchainHdrFormat(desc.texture.format)) {
@@ -2787,22 +3091,38 @@ void OnInitResourceView(device *dev, resource res, resource_usage, const resourc
             }
         }
     }
-    if (tracked) {
+    if (tracked || is_rt_or_ds) {
         std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
-        g_rtv_to_res[view.handle] = res.handle;
+        if (g_rtv_to_res.size() >= 65536u) {
+            g_rtv_to_res.clear();
+            g_view_cache_epoch.fetch_add(1, std::memory_order_release);
+        }
+        auto existing = g_rtv_to_res.find(view.handle);
+        const CachedViewInfo next_info{ res.handle, tracked };
+        if (existing != g_rtv_to_res.end() &&
+            (existing->second.res != next_info.res || existing->second.is_hdr_2d != next_info.is_hdr_2d)) {
+            g_view_cache_epoch.fetch_add(1, std::memory_order_release);
+        }
+        g_rtv_to_res[view.handle] = next_info;
+    } else if (had_existing_view) {
+        std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
+        if (g_rtv_to_res.erase(view.handle) > 0)
+            g_view_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 }
 
 void OnDestroyResourceView(device *, resource_view view) {
     if (!view.handle) return;
     std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
-    g_rtv_to_res.erase(view.handle);
+    if (g_rtv_to_res.erase(view.handle) > 0)
+        g_view_cache_epoch.fetch_add(1, std::memory_order_release);
 }
 
 bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *dev,
                      resource target_res, resource_usage target_state,
                      bool is_immediate, bool capture_only, bool is_pre_ui = false,
-                     const std::vector<DerivedReplayTarget> *hudless_replays = nullptr) {
+                     const std::vector<DerivedReplayTarget> *hudless_replays = nullptr,
+                     HudlessReplayStats *out_hl_stats = nullptr) {
     if (!cmd || !target_res.handle || !IsD3D12Device(dev))
         return false;
 
@@ -2956,8 +3276,11 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                 g_gpu.tex_row_hist_count.res, g_gpu.tex_row_hist_offset10.res,
                 g_gpu.tex_row_hist_max_nits.res, g_gpu.tex_row_meta.res
             };
-            for (int k = 0; k < 4; ++k)
-                cmd->barrier(bar_rw[k], resource_usage::unordered_access, resource_usage::unordered_access);
+            const resource_usage u_uav4[4] = {
+                resource_usage::unordered_access, resource_usage::unordered_access,
+                resource_usage::unordered_access, resource_usage::unordered_access
+            };
+            cmd->barrier(4, bar_rw, u_uav4, u_uav4);
 
             const resource_view srvs[3] = { active_src_srv, g_gpu.tex_apl_prev.srv, g_gpu.tex_fast_pq_nits.srv };
             const resource_view uavs[4] = {
@@ -3005,22 +3328,26 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
 
         // Passes 4-6: Highlight Contrast + CS_MainBoost
         {
-            const resource bar_main[6] = {
+            const bool run_main_bilateral = (cfg_snap.boost_mode != 0 && cfg_snap.enable_eotf_boost &&
+                                             cfg_snap.highlight_contrast_strength > 0.01f && eff_rolloff > 0.0f);
+            const resource bar_main[7] = {
                 g_gpu.tex_apl.res, g_gpu.tex_boost_params.res, g_gpu.tex_apl_instant.res,
-                g_gpu.tex_pq_frame_nits.res, g_gpu.tex_pq_frame_boost.res, g_gpu.tex_neural_state.res
+                g_gpu.tex_pq_frame_nits.res, g_gpu.tex_pq_frame_boost.res, g_gpu.tex_neural_state.res,
+                g_gpu.tex_hlpq_a.res
             };
-            const resource_usage u_uav[6] = {
+            const resource_usage u_uav[7] = {
                 resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access,
-                resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access
+                resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access,
+                resource_usage::unordered_access
             };
-            const resource_usage u_srv[6] = {
+            const resource_usage u_srv[7] = {
                 resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource,
-                resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource
+                resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource,
+                resource_usage::shader_resource
             };
-            cmd->barrier(6, bar_main, u_uav, u_srv);
+            cmd->barrier(run_main_bilateral ? 6u : 7u, bar_main, u_uav, u_srv);
 
-            if (cfg_snap.boost_mode != 0 && cfg_snap.enable_eotf_boost &&
-                cfg_snap.highlight_contrast_strength > 0.01f && eff_rolloff > 0.0f) {
+            if (run_main_bilateral) {
                 const resource_view srvs_h[3] = { active_src_srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv };
                 const resource_view uavs_h[1] = { g_gpu.tex_hlpq_b.uav };
                 DispatchEotfStage(cmd, g_gpu.st_hl_h, cb, srvs_h, 3, uavs_h, 1, smps,
@@ -3031,15 +3358,18 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                 const resource_view uavs_v[1] = { g_gpu.tex_hlpq_a.uav };
                 DispatchEotfStage(cmd, g_gpu.st_hl_v, cb, srvs_v, 2, uavs_v, 1, smps,
                                   (cb.HalfWidth + 15u) / 16u, (cb.HalfHeight + 127u) / 128u, 1);
-                cmd->barrier(g_gpu.tex_hlpq_b.res, resource_usage::shader_resource, resource_usage::unordered_access);
+                const resource hl_done_res[2] = { g_gpu.tex_hlpq_b.res, g_gpu.tex_hlpq_a.res };
+                const resource_usage hl_done_old[2] = { resource_usage::shader_resource, resource_usage::unordered_access };
+                const resource_usage hl_done_new[2] = { resource_usage::unordered_access, resource_usage::shader_resource };
+                cmd->barrier(2, hl_done_res, hl_done_old, hl_done_new);
             }
-
-            cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::unordered_access, resource_usage::shader_resource);
 
             const resource_view direct_uav = (use_direct_target_srv && !need_clean_shot_copy &&
                                               !cfg_snap.enable_neural_sharpen && g_gpu.st_main_inplace.pipe.handle != 0)
                 ? GetOrCreateTargetUavLocked(dev, target_res, tdesc, is_swapchain_bb)
                 : resource_view{ 0 };
+            if (out_hl_stats)
+                out_hl_stats->main_used_uav = (direct_uav.handle != 0);
             if (direct_uav.handle != 0) {
                 cmd->barrier(target_res, resource_usage::shader_resource, resource_usage::unordered_access);
                 const resource_view srvs_ip[7] = {
@@ -3101,11 +3431,25 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                 }
             }
 
-            // Multi-handoff DLSS-G consistency: replay ONLY Pass 6 using the exact solved frame LUT
-            // onto Streamline's pre-UI HUDLess leaf copies (zero APL re-solve, zero OSD leak).
+            // Multi-handoff DLSS-G consistency: replay Pass 6 using the exact solved frame LUT onto
+            // Streamline's pre-UI HUDLess leaf copies (rebuilding half-res bilateral base ONCE per unique
+            // pre-UI snapshot, ordering UAV-capable primaries first, batching barriers, and DMA-copying
+            // boosted output to pixel-identical sibling leaves).
             if (!is_pre_ui && hudless_replays && !hudless_replays->empty()) {
+                struct PreparedHlTarget {
+                    DerivedReplayTarget ht{};
+                    format              norm_fmt = format::unknown;
+                    uint32_t            usage = 0;
+                    int                 h_mode = 0;
+                    resource_view       srv{ 0 };
+                    resource_view       uav{ 0 };
+                };
+                PreparedHlTarget prepared[8];
+                size_t prep_count = 0;
+                const bool allow_hl_uav = (!cfg_snap.enable_neural_sharpen && g_gpu.st_main_inplace.pipe.handle != 0);
+                const auto bb_cs = static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire));
                 for (const auto &ht : *hudless_replays) {
-                    if (!ht.res.handle || ht.res.handle == target_res.handle)
+                    if (prep_count >= 8u || !ht.res.handle || ht.res.handle == target_res.handle)
                         continue;
                     const resource_desc hdesc = dev->get_resource_desc(ht.res);
                     if (hdesc.type != resource_type::texture_2d ||
@@ -3113,51 +3457,232 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                         hdesc.texture.height != tdesc.texture.height ||
                         !IsSwapchainHdrFormat(hdesc.texture.format))
                         continue;
-                    const int h_mode = DetectSwapchainInputMode(
-                        static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-                        hdesc.texture.format);
+                    const format h_norm_fmt = NormalizeColorViewFormat(hdesc.texture.format);
+                    const int h_mode = DetectSwapchainInputMode(bb_cs, hdesc.texture.format);
                     if (h_mode != 0 && h_mode != 1)
                         continue;
+                    PreparedHlTarget &pe = prepared[prep_count++];
+                    pe.ht = ht;
+                    pe.norm_fmt = h_norm_fmt;
+                    pe.usage = static_cast<uint32_t>(hdesc.usage);
+                    pe.h_mode = h_mode;
+                    pe.srv = GetOrCreateTargetSrvLocked(dev, ht.res, hdesc, false);
+                    pe.uav = allow_hl_uav ? GetOrCreateTargetUavLocked(dev, ht.res, hdesc, false) : resource_view{ 0 };
+                }
+
+                if (prep_count > 1u) {
+                    std::stable_sort(prepared, prepared + prep_count,
+                        [](const PreparedHlTarget &a, const PreparedHlTarget &b) {
+                            if (a.ht.snapshot_key != b.ht.snapshot_key)
+                                return a.ht.snapshot_key < b.ht.snapshot_key;
+                            if (a.norm_fmt != b.norm_fmt)
+                                return static_cast<uint32_t>(a.norm_fmt) < static_cast<uint32_t>(b.norm_fmt);
+                            if (a.ht.full_copy != b.ht.full_copy)
+                                return a.ht.full_copy && !b.ht.full_copy;
+                            const bool a_uav = (a.uav.handle != 0);
+                            const bool b_uav = (b.uav.handle != 0);
+                            if (a_uav != b_uav)
+                                return a_uav && !b_uav;
+                            const bool a_srv = (a.srv.handle != 0);
+                            const bool b_srv = (b.srv.handle != 0);
+                            return a_srv && !b_srv;
+                        });
+                }
+
+                const bool need_hl_bilateral = run_main_bilateral;
+                uint64_t hl_bilateral_snap_key = 0;
+                uint64_t cached_hl_snap_key = 0;
+                format   cached_hl_norm_fmt = format::unknown;
+                resource cached_hl_src{ 0 };
+                resource_usage cached_hl_orig_state = resource_usage::undefined;
+                bool     cached_hl_in_copy_source = false;
+                bool     out_tex_in_copy_source = false;
+
+                auto flush_held_copy_sources = [&]() {
+                    if (out_tex_in_copy_source) {
+                        cmd->barrier(out_tex.res, resource_usage::copy_source, resource_usage::unordered_access);
+                        out_tex_in_copy_source = false;
+                    }
+                    if (cached_hl_in_copy_source) {
+                        if (cached_hl_src.handle != 0 && cached_hl_orig_state != resource_usage::copy_source)
+                            cmd->barrier(cached_hl_src, resource_usage::copy_source, cached_hl_orig_state);
+                        cached_hl_in_copy_source = false;
+                    }
+                };
+
+                auto record_leaf_diag = [&](const PreparedHlTarget &pe_d, uint8_t path_code) {
+                    if (!out_hl_stats || out_hl_stats->leaf_count >= 8u)
+                        return;
+                    HudlessLeafDiag &ld = out_hl_stats->leaves[out_hl_stats->leaf_count++];
+                    ld.res = pe_d.ht.res.handle;
+                    ld.snap = pe_d.ht.snapshot_key;
+                    ld.fmt = static_cast<uint32_t>(pe_d.norm_fmt);
+                    ld.usage = pe_d.usage;
+                    ld.state = static_cast<uint32_t>(pe_d.ht.state);
+                    ld.first_state = static_cast<uint32_t>(pe_d.ht.first_barrier_state);
+                    ld.barriers = pe_d.ht.barrier_count;
+                    ld.full_copy = pe_d.ht.full_copy ? 1u : 0u;
+                    ld.uav_cap = (pe_d.uav.handle != 0) ? 1u : 0u;
+                    ld.srv_cap = (pe_d.srv.handle != 0) ? 1u : 0u;
+                    ld.path = path_code;
+                };
+
+                for (size_t idx = 0; idx < prep_count; ++idx) {
+                    const PreparedHlTarget &pe = prepared[idx];
+                    const DerivedReplayTarget &ht = pe.ht;
+                    const format h_norm_fmt = pe.norm_fmt;
+                    const bool has_next_matching_sibling =
+                        (idx + 1u < prep_count && ht.full_copy && ht.snapshot_key != 0 &&
+                         prepared[idx + 1u].ht.full_copy &&
+                         prepared[idx + 1u].ht.snapshot_key == ht.snapshot_key &&
+                         prepared[idx + 1u].norm_fmt == h_norm_fmt);
+
+                    // Fast-path: pixel-identical full-copy sibling leaf from the exact same unmodified
+                    // pre-UI snapshot -> hardware CopyResource instead of rerunning bilateral + MainBoost.
+                    if (ht.full_copy && ht.snapshot_key != 0 &&
+                        ht.snapshot_key == cached_hl_snap_key && h_norm_fmt == cached_hl_norm_fmt) {
+                        if (out_tex_in_copy_source && out_tex.res.handle != 0) {
+                            if (ht.state != resource_usage::copy_dest)
+                                cmd->barrier(ht.res, ht.state, resource_usage::copy_dest);
+                            cmd->copy_resource(out_tex.res, ht.res);
+                            if (!has_next_matching_sibling) {
+                                if (ht.state != resource_usage::copy_dest) {
+                                    const resource r2[2] = { out_tex.res, ht.res };
+                                    const resource_usage o2[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                                    const resource_usage n2[2] = { resource_usage::unordered_access, ht.state };
+                                    cmd->barrier(2, r2, o2, n2);
+                                } else {
+                                    cmd->barrier(out_tex.res, resource_usage::copy_source, resource_usage::unordered_access);
+                                }
+                                out_tex_in_copy_source = false;
+                            } else if (ht.state != resource_usage::copy_dest) {
+                                cmd->barrier(ht.res, resource_usage::copy_dest, ht.state);
+                            }
+                            if (out_hl_stats) out_hl_stats->dma_copies++;
+                            record_leaf_diag(pe, 4u);
+                            continue;
+                        }
+                        if (cached_hl_in_copy_source && cached_hl_src.handle != 0 && cached_hl_src.handle != ht.res.handle) {
+                            if (ht.state != resource_usage::copy_dest)
+                                cmd->barrier(ht.res, ht.state, resource_usage::copy_dest);
+                            cmd->copy_resource(cached_hl_src, ht.res);
+                            if (!has_next_matching_sibling) {
+                                const bool restore_src = (cached_hl_orig_state != resource_usage::copy_source);
+                                const bool restore_dst = (ht.state != resource_usage::copy_dest);
+                                if (restore_src && restore_dst) {
+                                    const resource r2[2] = { cached_hl_src, ht.res };
+                                    const resource_usage o2[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                                    const resource_usage n2[2] = { cached_hl_orig_state, ht.state };
+                                    cmd->barrier(2, r2, o2, n2);
+                                } else if (restore_src) {
+                                    cmd->barrier(cached_hl_src, resource_usage::copy_source, cached_hl_orig_state);
+                                } else if (restore_dst) {
+                                    cmd->barrier(ht.res, resource_usage::copy_dest, ht.state);
+                                }
+                                cached_hl_in_copy_source = false;
+                            } else if (ht.state != resource_usage::copy_dest) {
+                                cmd->barrier(ht.res, resource_usage::copy_dest, ht.state);
+                            }
+                            if (out_hl_stats) out_hl_stats->dma_copies++;
+                            record_leaf_diag(pe, 4u);
+                            continue;
+                        }
+                    }
+
+                    flush_held_copy_sources();
 
                     EotfAddonCB cb_h = cb;
-                    cb_h.EffectiveInputMode = h_mode;
+                    cb_h.EffectiveInputMode = pe.h_mode;
                     cb_h.ShowOSD = 0u;
                     cb_h.UseHudAplDelta = 0u;
 
-                    const resource_view h_uav = (!cfg_snap.enable_neural_sharpen && g_gpu.st_main_inplace.pipe.handle != 0)
-                        ? GetOrCreateTargetUavLocked(dev, ht.res, hdesc, false)
-                        : resource_view{ 0 };
-                    if (h_uav.handle != 0) {
-                        if (ht.state != resource_usage::unordered_access)
-                            cmd->barrier(ht.res, ht.state, resource_usage::unordered_access);
+                    resource_usage cur_h_st = ht.state;
+                    bool src0_copied = false;
+                    const auto copy_ht_to_src0 = [&]() -> bool {
+                        if (src0_copied) return true;
+                        if (need_clean_shot_copy || !g_gpu.eotf_io.src[0].srv.handle ||
+                            h_norm_fmt != g_gpu.eotf_io.fmt)
+                            return false;
+                        if (cur_h_st != resource_usage::copy_source) {
+                            const resource r2[2] = { ht.res, g_gpu.eotf_io.src[0].res };
+                            const resource_usage o2[2] = { cur_h_st, resource_usage::shader_resource };
+                            const resource_usage n2[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                            cmd->barrier(2, r2, o2, n2);
+                        } else {
+                            cmd->barrier(g_gpu.eotf_io.src[0].res, resource_usage::shader_resource, resource_usage::copy_dest);
+                        }
+                        cmd->copy_resource(ht.res, g_gpu.eotf_io.src[0].res);
+                        cmd->barrier(g_gpu.eotf_io.src[0].res, resource_usage::copy_dest, resource_usage::shader_resource);
+                        cur_h_st = resource_usage::copy_source;
+                        src0_copied = true;
+                        return true;
+                    };
+
+                    if (need_hl_bilateral && (ht.snapshot_key == 0 || hl_bilateral_snap_key != ht.snapshot_key)) {
+                        resource_view hl_src = pe.srv;
+                        if (hl_src.handle != 0) {
+                            if (cur_h_st != resource_usage::shader_resource) {
+                                cmd->barrier(ht.res, cur_h_st, resource_usage::shader_resource);
+                                cur_h_st = resource_usage::shader_resource;
+                            }
+                        } else if (copy_ht_to_src0()) {
+                            hl_src = g_gpu.eotf_io.src[0].srv;
+                        }
+                        if (hl_src.handle != 0) {
+                            cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::shader_resource, resource_usage::unordered_access);
+                            const resource_view srvs_h[3] = { hl_src, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv };
+                            const resource_view uavs_h[1] = { g_gpu.tex_hlpq_b.uav };
+                            DispatchEotfStage(cmd, g_gpu.st_hl_h, cb_h, srvs_h, 3, uavs_h, 1, smps,
+                                              (cb_h.HalfWidth + 127u) / 128u, (cb_h.HalfHeight + 3u) / 4u, 1);
+
+                            cmd->barrier(g_gpu.tex_hlpq_b.res, resource_usage::unordered_access, resource_usage::shader_resource);
+                            const resource_view srvs_v[2] = { g_gpu.tex_hlpq_b.srv, g_gpu.tex_boost_params.srv };
+                            const resource_view uavs_v[1] = { g_gpu.tex_hlpq_a.uav };
+                            DispatchEotfStage(cmd, g_gpu.st_hl_v, cb_h, srvs_v, 2, uavs_v, 1, smps,
+                                              (cb_h.HalfWidth + 15u) / 16u, (cb_h.HalfHeight + 127u) / 128u, 1);
+                            const resource hl_done_res[2] = { g_gpu.tex_hlpq_b.res, g_gpu.tex_hlpq_a.res };
+                            const resource_usage hl_done_old[2] = { resource_usage::shader_resource, resource_usage::unordered_access };
+                            const resource_usage hl_done_new[2] = { resource_usage::unordered_access, resource_usage::shader_resource };
+                            cmd->barrier(2, hl_done_res, hl_done_old, hl_done_new);
+                            hl_bilateral_snap_key = ht.snapshot_key;
+                            if (out_hl_stats) out_hl_stats->bilateral_runs++;
+                        }
+                    }
+
+                    if (pe.uav.handle != 0) {
+                        if (cur_h_st != resource_usage::unordered_access)
+                            cmd->barrier(ht.res, cur_h_st, resource_usage::unordered_access);
                         const resource_view srvs_ip[7] = {
                             g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_apl_instant.srv,
                             g_gpu.tex_pq_frame_nits.srv, g_gpu.tex_pq_frame_boost.srv,
                             g_gpu.tex_hlpq_a.srv, g_gpu.tex_neural_state.srv
                         };
-                        const resource_view uavs_ip[1] = { h_uav };
+                        const resource_view uavs_ip[1] = { pe.uav };
                         DispatchEotfStage(cmd, g_gpu.st_main_inplace, cb_h, srvs_ip, 7, uavs_ip, 1, smps,
                                           (cb_h.BufferWidth + 15u) / 16u, (cb_h.BufferHeight + 15u) / 16u, 1);
-                        if (ht.state != resource_usage::unordered_access)
+                        if (out_hl_stats) out_hl_stats->uav_dispatches++;
+                        record_leaf_diag(pe, 1u);
+                        if (has_next_matching_sibling) {
+                            cmd->barrier(ht.res, resource_usage::unordered_access, resource_usage::copy_source);
+                            cached_hl_snap_key = ht.snapshot_key;
+                            cached_hl_norm_fmt = h_norm_fmt;
+                            cached_hl_src = ht.res;
+                            cached_hl_orig_state = ht.state;
+                            cached_hl_in_copy_source = true;
+                        } else if (ht.state != resource_usage::unordered_access) {
                             cmd->barrier(ht.res, resource_usage::unordered_access, ht.state);
-                    } else if (NormalizeColorViewFormat(hdesc.texture.format) == g_gpu.eotf_io.fmt && out_tex.uav.handle != 0) {
-                        const resource_view h_srv = GetOrCreateTargetSrvLocked(dev, ht.res, hdesc, false);
-                        resource_view replay_src = h_srv;
-                        resource_usage cur_h_st = ht.state;
+                        }
+                    } else if (h_norm_fmt == g_gpu.eotf_io.fmt && out_tex.uav.handle != 0) {
+                        resource_view replay_src = pe.srv;
+                        bool used_copy_in = false;
                         if (replay_src.handle != 0) {
                             if (cur_h_st != resource_usage::shader_resource) {
                                 cmd->barrier(ht.res, cur_h_st, resource_usage::shader_resource);
                                 cur_h_st = resource_usage::shader_resource;
                             }
-                        } else if (!need_clean_shot_copy && g_gpu.eotf_io.src[0].srv.handle != 0) {
-                            const resource c_res[2] = { ht.res, g_gpu.eotf_io.src[0].res };
-                            const resource_usage c_old[2] = { cur_h_st, resource_usage::shader_resource };
-                            const resource_usage c_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-                            const resource_usage c_done[2] = { cur_h_st, resource_usage::shader_resource };
-                            cmd->barrier(2, c_res, c_old, c_mid);
-                            cmd->copy_resource(ht.res, g_gpu.eotf_io.src[0].res);
-                            cmd->barrier(2, c_res, c_mid, c_done);
+                        } else if (copy_ht_to_src0()) {
                             replay_src = g_gpu.eotf_io.src[0].srv;
+                            used_copy_in = true;
                         }
                         if (replay_src.handle != 0) {
                             const resource_view srvs_m[8] = {
@@ -3168,20 +3693,50 @@ bool RunEotfOnTarget(command_list *cmd, command_queue *queue_for_wait, device *d
                             const resource_view uavs_m[1] = { out_tex.uav };
                             DispatchEotfStage(cmd, g_gpu.st_main, cb_h, srvs_m, 8, uavs_m, 1, smps,
                                               (cb_h.BufferWidth + 15u) / 16u, (cb_h.BufferHeight + 15u) / 16u, 1);
-                            const resource cp_res[2] = { out_tex.res, ht.res };
-                            const resource_usage cp_old[2] = { resource_usage::unordered_access, cur_h_st };
-                            const resource_usage cp_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-                            const resource_usage cp_done[2] = { resource_usage::unordered_access, ht.state };
-                            cmd->barrier(2, cp_res, cp_old, cp_mid);
+                            if (out_hl_stats) {
+                                if (used_copy_in) out_hl_stats->copy_in_dispatches++;
+                                else out_hl_stats->srv_out_dispatches++;
+                            }
+                            record_leaf_diag(pe, used_copy_in ? 3u : 2u);
+                            if (cur_h_st != resource_usage::copy_dest) {
+                                const resource r2[2] = { out_tex.res, ht.res };
+                                const resource_usage o2[2] = { resource_usage::unordered_access, cur_h_st };
+                                const resource_usage n2[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                                cmd->barrier(2, r2, o2, n2);
+                            } else {
+                                cmd->barrier(out_tex.res, resource_usage::unordered_access, resource_usage::copy_source);
+                            }
                             cmd->copy_resource(out_tex.res, ht.res);
-                            cmd->barrier(2, cp_res, cp_mid, cp_done);
+                            if (has_next_matching_sibling) {
+                                if (ht.state != resource_usage::copy_dest)
+                                    cmd->barrier(ht.res, resource_usage::copy_dest, ht.state);
+                                cached_hl_snap_key = ht.snapshot_key;
+                                cached_hl_norm_fmt = h_norm_fmt;
+                                cached_hl_src = { 0 };
+                                out_tex_in_copy_source = true;
+                            } else if (ht.state != resource_usage::copy_dest) {
+                                const resource r2[2] = { out_tex.res, ht.res };
+                                const resource_usage o2[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+                                const resource_usage n2[2] = { resource_usage::unordered_access, ht.state };
+                                cmd->barrier(2, r2, o2, n2);
+                            } else {
+                                cmd->barrier(out_tex.res, resource_usage::copy_source, resource_usage::unordered_access);
+                            }
+                        } else {
+                            if (cur_h_st != ht.state)
+                                cmd->barrier(ht.res, cur_h_st, ht.state);
+                            record_leaf_diag(pe, 0u);
                         }
+                    } else {
+                        if (cur_h_st != ht.state)
+                            cmd->barrier(ht.res, cur_h_st, ht.state);
+                        record_leaf_diag(pe, 0u);
                     }
                 }
+                flush_held_copy_sources();
             }
 
-            cmd->barrier(g_gpu.tex_hlpq_a.res, resource_usage::shader_resource, resource_usage::unordered_access);
-            cmd->barrier(6, bar_main, u_srv, u_uav);
+            cmd->barrier(7, bar_main, u_srv, u_uav);
         }
 
         if (ts_slot >= 0) {
@@ -3340,7 +3895,7 @@ inline CmdTrack *GetOrCreateTrack(command_list *cmd) {
 inline bool PreUIHookActive() {
     const bool need_pre_ui = BloomActive()
 #if WUWA_INCLUDE_EOTF
-        || EotfPreUIActive()
+        || (EotfPreUIActive() && !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire))
 #endif
         ;
     return !t_in_addon_dispatch &&
@@ -3389,6 +3944,7 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
         if (is_ui_hash) g_ui_hash_pipelines.insert(pipe.handle);
         if (is_output_hash) g_output_hash_pipelines.insert(pipe.handle);
         if (is_compute) g_compute_pipelines.insert(pipe.handle);
+        g_pipe_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
     if (!YieldedToUnified() && layout.handle && ps_idx >= 0) {
@@ -3440,10 +3996,13 @@ void OnDestroyPipeline(device *dev, pipeline pipe) {
     if (!pipe.handle || !IsD3D12Device(dev)) return;
     {
         std::unique_lock<std::shared_mutex> lock(g_pipe_mutex);
-        g_blended_pipelines.erase(pipe.handle);
-        g_ui_hash_pipelines.erase(pipe.handle);
-        g_output_hash_pipelines.erase(pipe.handle);
-        g_compute_pipelines.erase(pipe.handle);
+        const bool removed_any =
+            (g_blended_pipelines.erase(pipe.handle) > 0) |
+            (g_ui_hash_pipelines.erase(pipe.handle) > 0) |
+            (g_output_hash_pipelines.erase(pipe.handle) > 0) |
+            (g_compute_pipelines.erase(pipe.handle) > 0);
+        if (removed_any)
+            g_pipe_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
     NativeBloomClones removed;
@@ -3594,6 +4153,17 @@ bool IsD3D12DirectCommandList(command_list *cmd) {
     return raw_cl != nullptr && raw_cl->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
 }
 
+inline bool IsCmdDirectCached(command_list *cmd, CmdTrack *tr) {
+    if (tr) {
+        if (tr->cl_direct_state != 0)
+            return tr->cl_direct_state == 2;
+        const bool direct = IsD3D12DirectCommandList(cmd);
+        tr->cl_direct_state = direct ? 2 : 1;
+        return direct;
+    }
+    return IsD3D12DirectCommandList(cmd);
+}
+
 D3D12HeapSnapshot SnapshotD3D12DescriptorHeaps(command_list *cmd) {
     D3D12HeapSnapshot snap{};
     if (!cmd) return snap;
@@ -3621,18 +4191,21 @@ D3D12HeapSnapshot SnapshotD3D12DescriptorHeaps(command_list *cmd) {
     return snap;
 }
 
-uint64_t GetViewResourceHandleAny(device *dev, resource_view view) {
+uint64_t GetViewResourceHandleAny(device *dev, resource_view view, CmdTrack *tr = nullptr) {
     if (!view.handle) return 0;
 #if WUWA_INCLUDE_EOTF
-    const uint64_t cached = ResolveViewToRes(dev, view);
-    if (cached != 0) return cached;
-#endif
+    return ResolveViewInfo(dev, view, tr).res;
+#else
+    (void)tr;
     return dev ? dev->get_resource_from_view(view).handle : 0;
+#endif
 }
 
 void InvalidateTransitionedRenderTargets(device *dev, CmdTrack *tr, uint32_t count,
                                          const resource *resources, const resource_usage *new_states) {
     if (!tr || !resources || !new_states || count == 0) return;
+    if (tr->curr_rtv_count == 0 && tr->curr_dsv.handle == 0) return;
+    (void)dev;
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t rh = resources[i].handle;
         if (!rh) continue;
@@ -3641,7 +4214,7 @@ void InvalidateTransitionedRenderTargets(device *dev, CmdTrack *tr, uint32_t cou
         if (tr->curr_rtv_count > 0 &&
             (n & resource_usage::render_target) == resource_usage::undefined) {
             for (uint32_t r = 0; r < tr->curr_rtv_count; ++r) {
-                if (GetViewResourceHandleAny(dev, tr->curr_rtvs[r]) == rh) {
+                if (tr->curr_rtv_res[r] == rh) {
                     tr->curr_rtv_count = 0;
                     tr->curr_res0 = { 0 };
                     tr->curr_rtv_fmt = format::unknown;
@@ -3653,8 +4226,10 @@ void InvalidateTransitionedRenderTargets(device *dev, CmdTrack *tr, uint32_t cou
 
         if (tr->curr_dsv.handle != 0 &&
             (n & (resource_usage::depth_stencil | resource_usage::depth_stencil_write)) == resource_usage::undefined) {
-            if (dev && dev->get_resource_from_view(tr->curr_dsv).handle == rh)
+            if (tr->curr_dsv_res == rh) {
                 tr->curr_dsv = { 0 };
+                tr->curr_dsv_res = 0;
+            }
         }
     }
 }
@@ -3774,8 +4349,15 @@ void RestoreGraphicsState(command_list *cmd, const CmdTrack &tr,
 
 uint8_t GetPipelineFlagsCached(CmdTrack *tr, pipeline pipe) {
     if (!pipe.handle) return 0;
-    if (tr->cached_pipe_checked.handle == pipe.handle)
-        return tr->cached_pipe_flags;
+    const uint64_t pepoch = g_pipe_cache_epoch.load(std::memory_order_acquire);
+    const uint32_t slot = static_cast<uint32_t>((pipe.handle ^ (pipe.handle >> 6) ^ (pipe.handle >> 13)) & (CmdTrack::kLocalCacheSlots - 1u));
+    if (tr->pipe_cache_epoch == pepoch) {
+        if (tr->pipe_cache_key[slot] == pipe.handle)
+            return tr->pipe_cache_flags[slot];
+    } else {
+        tr->pipe_cache_key.fill(0);
+        tr->pipe_cache_epoch = pepoch;
+    }
 
     uint8_t f = 0;
     {
@@ -3785,8 +4367,10 @@ uint8_t GetPipelineFlagsCached(CmdTrack *tr, pipeline pipe) {
         if (g_output_hash_pipelines.find(pipe.handle) != g_output_hash_pipelines.end()) f |= 4u;
         if (g_compute_pipelines.find(pipe.handle) != g_compute_pipelines.end()) f |= 8u;
     }
-    tr->cached_pipe_checked = pipe;
-    tr->cached_pipe_flags = f;
+    if (tr->pipe_cache_epoch == g_pipe_cache_epoch.load(std::memory_order_acquire)) {
+        tr->pipe_cache_key[slot] = pipe.handle;
+        tr->pipe_cache_flags[slot] = f;
+    }
     return f;
 }
 
@@ -3804,6 +4388,7 @@ bool ExecutePreUIPasses(command_list *cmd, device *dev, resource target_res, for
             if (CmdTrack *tr = cmd ? cmd->get_private_data<CmdTrack>() : nullptr)
                 tr->preui_eotf_ran_on_res = target_res.handle;
             g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
+            g_ran_fp16_preui_eotf_this_frame.store(true, std::memory_order_release);
             g_gpu.running_preui_eotf.store(true, std::memory_order_release);
             ran_any = true;
         }
@@ -3890,11 +4475,11 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
     if (YieldedToUnified() || !IsD3D12Device(dev)) return;
 
     CmdTrack *tr = cmd->get_private_data<CmdTrack>();
+    if (!IsCmdDirectCached(cmd, tr))
+        return;
+
     if (tr)
         InvalidateTransitionedRenderTargets(dev, tr, count, resources, new_states);
-
-    if (!IsD3D12DirectCommandList(cmd))
-        return;
 
     if (tr && tr->pending_post_tonemap && PreUIHookActive()) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -3907,23 +4492,80 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
 
 #if WUWA_INCLUDE_EOTF
     const int eotf_timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
-    if (!old_states || EotfPausedForStandalone() || (eotf_timing != 0 && eotf_timing != 2))
+    if (!old_states || !EotfActive() || (eotf_timing != 0 && eotf_timing != 2))
+        return;
+    if (tr && !tr->tracked_from_reset)
         return;
 
-    // Keep exact D3D12 resource states updated for tracked pre-final HUDless derived copies
-    // BEFORE filtering out copy/non-handoff barriers.
-    if (g_det.has_derived_copies.load(std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> dlock(g_det.mutex);
+    // Track actual D3D12 write-state entry on the active proxy ring buffer so snapshot_key only
+    // increments when the GPU can genuinely modify pixels (not on bare OMSetRenderTargets binds).
+    const uint64_t active_ring_fast = (eotf_timing == 0)
+        ? g_det.active_native_ring_res_fast.load(std::memory_order_relaxed) : 0ull;
+    if (active_ring_fast != 0) {
         for (uint32_t i = 0; i < count; ++i) {
-            const uint64_t rh = resources[i].handle;
-            auto dit = g_det.derived_to_root.find(rh);
-            if (dit == g_det.derived_to_root.end()) continue;
-            auto pit = g_det.pending_derived_copies.find(dit->second);
-            if (pit == g_det.pending_derived_copies.end()) continue;
-            for (auto &t : pit->second) {
-                if (t.res == rh) {
-                    t.last_state = new_states[i];
-                    t.state_from_barrier = true;
+            if (resources[i].handle == active_ring_fast) {
+                const resource_usage ns = new_states[i];
+                if ((ns & (resource_usage::render_target | resource_usage::unordered_access |
+                           resource_usage::copy_dest | resource_usage::resolve_dest)) != resource_usage::undefined) {
+                    const uint32_t ep = g_det.active_native_write_epoch.fetch_add(1, std::memory_order_relaxed) + 1u;
+                    if (IsEotfDiagLogActive()) {
+                        char msg[192] = {};
+                        std::snprintf(msg, sizeof(msg),
+                            "WuWa_GlareBloom_EOTF [diag]: Active ring entered write state res=0x%llX old=0x%X new=0x%X epoch=%u",
+                            static_cast<unsigned long long>(active_ring_fast),
+                            static_cast<unsigned int>(old_states[i]),
+                            static_cast<unsigned int>(ns),
+                            ep);
+                        reshade::log::message(reshade::log::level::info, msg);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep exact D3D12 resource states updated for tracked pre-final HUDless derived copies
+    // BEFORE filtering out copy/non-handoff barriers (lock-free seqlock pre-filter avoids mutex on 99.9% of barriers).
+    if (eotf_timing == 0 && g_det.has_derived_copies.load(std::memory_order_relaxed)) {
+        bool any_derived = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (g_det.MayBeDerivedFast(resources[i].handle)) {
+                any_derived = true;
+                break;
+            }
+        }
+        if (any_derived) {
+            std::lock_guard<std::mutex> dlock(g_det.mutex);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t rh = resources[i].handle;
+                auto dit = g_det.derived_to_root.find(rh);
+                if (dit == g_det.derived_to_root.end()) continue;
+                auto pit = g_det.pending_derived_copies.find(dit->second);
+                if (pit == g_det.pending_derived_copies.end()) continue;
+                const resource_usage os = old_states[i];
+                const resource_usage ns = new_states[i];
+                const bool new_is_write = ((ns & (resource_usage::render_target | resource_usage::unordered_access |
+                                                  resource_usage::copy_dest | resource_usage::resolve_dest)) != resource_usage::undefined);
+                const bool new_is_noncopy_write = ((ns & (resource_usage::render_target | resource_usage::unordered_access |
+                                                          resource_usage::resolve_dest)) != resource_usage::undefined);
+                const bool old_is_read = ((os & (resource_usage::shader_resource | resource_usage::copy_source)) != resource_usage::undefined);
+                const bool new_is_read = ((ns & (resource_usage::shader_resource | resource_usage::copy_source)) != resource_usage::undefined);
+                for (auto &t : pit->second) {
+                    if (t.res == rh) {
+                        if (!t.state_from_barrier)
+                            t.first_barrier_state = ns;
+                        t.last_state = ns;
+                        t.state_from_barrier = true;
+                        if (t.barrier_count < 65535u) t.barrier_count++;
+                        if (old_is_read || new_is_read) {
+                            if (!t.seen_read_state) {
+                                t.read_handoff_idx = g_det.active_native_handoff_idx;
+                                t.read_write_epoch = g_det.active_native_write_epoch.load(std::memory_order_acquire);
+                            }
+                            t.seen_read_state = true;
+                        }
+                        if (new_is_noncopy_write || (t.seen_read_state && new_is_write))
+                            t.consumed_or_overwritten = true;
+                    }
                 }
             }
         }
@@ -3940,7 +4582,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             bool target_was_bound_rtv = false;
             if (!can_restore_rtvs && tr->curr_rtv_count > 0) {
                 for (uint32_t r = 0; r < tr->curr_rtv_count; ++r) {
-                    if (GetViewResourceHandleAny(dev, tr->curr_rtvs[r]) == rh) {
+                    if (tr->curr_rtv_res[r] == rh) {
                         target_was_bound_rtv = true;
                         break;
                     }
@@ -3979,7 +4621,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
         }
         if (res_norm_fmt == format::unknown) continue;
 
-        enum class BarrierAction { None, PreFgFinalBoost, BeforeHudPreUiBoost, BeforeHudPostUiMeasure };
+        enum class BarrierAction { None, PreFgFinalBoost, BeforeHudPreUiBoost, BeforeHud2dMenuBoost, BeforeHudPostUiMeasure };
         BarrierAction action = BarrierAction::None;
         const bool diag_on = IsEotfDiagLogActive();
         bool diag_skip_boosted = false;
@@ -3988,10 +4630,13 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
         uint32_t diag_h_idx = 0;
         uint32_t diag_h_target = 1;
         uint32_t diag_promoted_n = 0;
+        uint32_t diag_pruned_consumed = 0;
         std::vector<DerivedReplayTarget> hudless_replays;
+        std::vector<DerivedReplayTarget> pruned_leaves;
         {
             std::lock_guard<std::mutex> dlock(g_det.mutex);
-            if (g_det.disqualified_this_frame.find(rh) != g_det.disqualified_this_frame.end())
+            if (g_det.disqualified_this_frame.find(rh) != g_det.disqualified_this_frame.end() ||
+                g_det.known_midframe_resources.find(rh) != g_det.known_midframe_resources.end())
                 continue;
 
             const bool rtv_ok = is_rtv_handoff || (tr && tr->WasRtvWritten(rh));
@@ -4009,60 +4654,58 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             if (g_det.locked_ring_rtv_only && !rtv_ok) {
                 diag_skip_non_rtv = diag_on;
             } else {
-                const bool in_ring =
-                    (g_det.locked_ring.find(rh) != g_det.locked_ring.end()) ||
-                    (!g_det.locked_ring.empty() &&
-                     g_det.locked_ring.size() < ProxyDetectorState::kMaxProxyRingBuffers &&
-                     g_det.locked_ring_fmt == res_norm_fmt &&
-                     (g_det.locked_ring_rtv_only ? rtv_ok : (tr && tr->WasWritten(rh))));
+                // Only trigger on buffers verified in OnPresent (never speculatively insert mid-frame RTs here)
+                const bool in_ring = (g_det.locked_ring.find(rh) != g_det.locked_ring.end());
                 if (in_ring) {
-                    g_det.locked_ring.insert(rh);
-                    if (g_det.locked_ring_fmt == format::unknown)
-                        g_det.locked_ring_fmt = res_norm_fmt;
-
                     const uint64_t now_ms = GetEotfSteadyNowMs();
+                    const bool single_buf_ring = (g_det.locked_ring.size() <= 1u);
                     const bool is_new_native_frame =
                         (g_det.active_native_ring_res == 0) ||
                         (rh != g_det.active_native_ring_res) ||
-                        (g_det.locked_ring.size() <= 1u && g_det.present_seq > g_det.active_native_last_present_seq) ||
-                        (g_det.active_native_handoff_idx >= g_det.learned_handoffs_per_frame &&
-                         (g_det.present_seq > g_det.active_native_last_present_seq ||
-                          (now_ms >= g_det.active_native_last_ms && (now_ms - g_det.active_native_last_ms) >= 5ull))) ||
+                        (single_buf_ring &&
+                         g_det.active_native_handoff_idx >= g_det.learned_handoffs_per_frame &&
+                         g_det.frame_id > g_det.active_native_last_frame_id) ||
                         (now_ms >= g_det.active_native_last_ms && (now_ms - g_det.active_native_last_ms) >= 100ull);
 
                     if (is_new_native_frame) {
                         if (g_det.active_native_ring_res != 0 && g_det.active_native_handoff_idx > 0) {
                             const uint32_t prev_cnt = (std::min)(g_det.active_native_handoff_idx, 4u);
                             if (prev_cnt > g_det.learned_handoffs_per_frame) {
-                                g_det.learned_handoffs_per_frame = prev_cnt;
                                 g_det.stable_lower_handoff_frames = 0;
-                                diag_promoted_n = prev_cnt;
+                                g_det.stable_higher_handoff_frames++;
+                                if (!g_det.has_demoted_handoffs || g_det.stable_higher_handoff_frames >= 2u) {
+                                    g_det.learned_handoffs_per_frame = prev_cnt;
+                                    g_det.stable_higher_handoff_frames = 0;
+                                    diag_promoted_n = prev_cnt;
+                                }
                             } else if (prev_cnt < g_det.learned_handoffs_per_frame) {
+                                g_det.stable_higher_handoff_frames = 0;
                                 g_det.stable_lower_handoff_frames++;
                                 if (g_det.stable_lower_handoff_frames >= 3u) {
                                     g_det.learned_handoffs_per_frame = prev_cnt;
                                     g_det.stable_lower_handoff_frames = 0;
+                                    g_det.has_demoted_handoffs = true;
                                     diag_promoted_n = prev_cnt;
                                 }
                             } else {
                                 g_det.stable_lower_handoff_frames = 0;
+                                g_det.stable_higher_handoff_frames = 0;
                             }
                         }
-                        g_det.active_native_ring_res = rh;
+                        g_det.SetActiveNativeRingResLocked(rh);
                         g_det.active_native_handoff_idx = 0;
                         g_det.active_native_boosted = false;
                         g_det.pending_derived_copies.clear();
                         g_det.derived_to_root.clear();
-                        g_det.has_derived_copies.store(false, std::memory_order_relaxed);
-                        g_det.ring_owns_preui_eotf.store(
-                            !g_det.locked_ring.empty() && g_det.learned_handoffs_per_frame >= 2u,
-                            std::memory_order_release);
+                        g_det.RefreshDerivedFastLocked();
+                        UpdateRingOwnsPreUiEotfLocked();
                         if (g_det.boosted_resources.erase(rh) > 0)
-                            g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+                            g_det.RefreshBoostedFastLocked();
                     }
 
                     g_det.active_native_handoff_idx++;
-                    g_det.active_native_last_present_seq = g_det.present_seq;
+                    const uint32_t handoff_prev_write_epoch = g_det.active_native_write_epoch.exchange(0, std::memory_order_acq_rel);
+                    g_det.active_native_last_frame_id = g_det.frame_id;
                     g_det.active_native_last_ms = now_ms;
                     diag_h_idx = g_det.active_native_handoff_idx;
                     diag_h_target = g_det.learned_handoffs_per_frame;
@@ -4075,25 +4718,24 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                         : (!g_det.boosted_this_native_frame && !already_boosted);
 
                     if (eotf_timing == 2) {
-                        if (diag_h_target >= 2u) {
-                            if (diag_h_idx == 1u && gate_ok) {
-                                g_det.active_native_boosted = true;
-                                g_det.boosted_this_native_frame = true;
-                                g_det.boosted_resources[rh] = g_det.present_seq;
-                                g_det.has_boosted_resources.store(true, std::memory_order_relaxed);
-                                g_det.presents_without_prefg = 0;
-                                g_det.allow_standard_fallback = false;
-                                action = BarrierAction::BeforeHudPreUiBoost;
-                            } else if (diag_h_idx >= diag_h_target) {
-                                action = BarrierAction::BeforeHudPostUiMeasure;
-                            }
+                        if (diag_h_idx == 1u && gate_ok) {
+                            g_det.active_native_boosted = true;
+                            g_det.boosted_this_native_frame = true;
+                            g_det.boosted_resources[rh] = g_det.present_seq;
+                            g_det.RefreshBoostedFastLocked();
+                            g_det.presents_without_prefg = 0;
+                            g_det.allow_standard_fallback = false;
+                            action = (diag_h_target >= 2u)
+                                ? BarrierAction::BeforeHudPreUiBoost
+                                : BarrierAction::BeforeHud2dMenuBoost;
+                        } else if (diag_h_target >= 2u && diag_h_idx >= diag_h_target) {
+                            action = BarrierAction::BeforeHudPostUiMeasure;
                         }
                     } else {
                         if (gate_ok && diag_h_idx >= diag_h_target) {
                             g_det.active_native_boosted = true;
                             g_det.boosted_this_native_frame = true;
                             g_det.boosted_resources[rh] = g_det.present_seq;
-                            g_det.has_boosted_resources.store(true, std::memory_order_relaxed);
                             g_det.presents_without_prefg = 0;
                             g_det.allow_standard_fallback = false;
                             action = BarrierAction::PreFgFinalBoost;
@@ -4101,14 +4743,40 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                             auto pit = g_det.pending_derived_copies.find(rh);
                             if (pit != g_det.pending_derived_copies.end()) {
                                 for (auto &t : pit->second) {
-                                    if (t.is_leaf && !t.boosted_this_frame && (t.recorded_cmd == cmd || t.state_from_barrier)) {
+                                    if (!t.is_leaf || t.boosted_this_frame)
+                                        continue;
+                                    const uint32_t copy_handoff = static_cast<uint32_t>(t.snapshot_key >> 32);
+                                    const uint32_t copy_epoch   = static_cast<uint32_t>(t.snapshot_key & 0xFFFFFFFFull);
+                                    const bool root_wrote_after_read =
+                                        t.seen_read_state &&
+                                        (diag_h_idx > t.read_handoff_idx ||
+                                         (diag_h_idx == t.read_handoff_idx && handoff_prev_write_epoch > t.read_write_epoch));
+                                    const bool is_mid_pass_ui_scratch =
+                                        (copy_epoch >= 1u) && (copy_handoff < diag_h_idx) && root_wrote_after_read;
+                                    if (t.consumed_or_overwritten || is_mid_pass_ui_scratch) {
                                         t.boosted_this_frame = true;
-                                        hudless_replays.push_back(DerivedReplayTarget{ resource{ t.res }, t.last_state });
+                                        diag_pruned_consumed++;
+                                        if (diag_on) {
+                                            pruned_leaves.push_back(DerivedReplayTarget{
+                                                resource{ t.res }, t.last_state, t.first_barrier_state,
+                                                t.barrier_count, t.snapshot_key, t.full_copy,
+                                                static_cast<uint8_t>(t.consumed_or_overwritten ? 1u : 2u)
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    if (t.recorded_cmd == cmd || t.state_from_barrier) {
+                                        t.boosted_this_frame = true;
+                                        hudless_replays.push_back(DerivedReplayTarget{
+                                            resource{ t.res }, t.last_state, t.first_barrier_state,
+                                            t.barrier_count, t.snapshot_key, t.full_copy, 0u
+                                        });
                                         g_det.boosted_resources[t.res] = g_det.present_seq;
                                         g_det.disqualified_this_frame.insert(t.res);
                                     }
                                 }
                             }
+                            g_det.RefreshBoostedFastLocked();
                         } else if (gate_ok && diag_h_idx < diag_h_target) {
                             diag_wait_final = diag_on;
                         } else if (already_boosted) {
@@ -4147,19 +4815,28 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             reshade::log::message(reshade::log::level::info, msg);
         }
 
-        if (action == BarrierAction::BeforeHudPreUiBoost) {
+        if (action == BarrierAction::BeforeHudPreUiBoost || action == BarrierAction::BeforeHud2dMenuBoost) {
+            const bool is_2d_menu = (action == BarrierAction::BeforeHud2dMenuBoost);
             if (!EotfActive()) {
                 {
                     std::lock_guard<std::mutex> dlock(g_det.mutex);
                     g_det.active_native_boosted = false;
                     g_det.boosted_resources.erase(rh);
-                    g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+                    g_det.RefreshBoostedFastLocked();
                 }
                 g_gpu.running_preui_eotf.store(false, std::memory_order_release);
                 break;
             }
-            // Guard against 1-frame startup overlap if FlushPendingPostTonemap already boosted this exact target on this CL
-            if (tr && tr->preui_eotf_ran_on_res == rh) {
+            // Guard against 1-frame startup/re-lock or 2D->3D transition overlap if ExecutePreUIPasses already boosted FP16 this frame
+            // (must check the FP16-only flag, never g_ran_pre_ui_eotf_this_frame, so 2-frame-in-flight pipelining never skips Frame N+1)
+            if ((tr && tr->preui_eotf_ran_on_res != 0) ||
+                g_ran_fp16_preui_eotf_this_frame.exchange(false, std::memory_order_acq_rel)) {
+                {
+                    std::lock_guard<std::mutex> dlock(g_det.mutex);
+                    g_det.active_native_boosted = false;
+                    g_det.boosted_resources.erase(rh);
+                    g_det.RefreshBoostedFastLocked();
+                }
                 g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
                 g_gpu.running_preui_eotf.store(true, std::memory_order_release);
                 break;
@@ -4167,8 +4844,14 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             const bool capture_only = g_screenshot_pending_next_present.load(std::memory_order_acquire);
             const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(cmd);
             ScopedAddonDispatch guard;
-            if (RunEotfOnTarget(cmd, g_queue.load(std::memory_order_acquire), dev, resources[i], n,
-                                /*is_immediate=*/false, capture_only, /*is_pre_ui=*/true)) {
+            command_queue *q = g_queue.load(std::memory_order_acquire);
+            if (RunEotfOnTarget(cmd, q, dev, resources[i], n,
+                                /*is_immediate=*/false, capture_only, /*is_pre_ui=*/!is_2d_menu)) {
+                if (is_2d_menu) {
+                    g_need_postui_hud_measure.store(false, std::memory_order_release);
+                    if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+                        RunHudAplMeasureOnTarget(cmd, q, dev, resources[i], n, 2u);
+                }
                 restore_after_barrier_dispatch(n, rh, heap_snap);
                 g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
                 g_gpu.running_preui_eotf.store(true, std::memory_order_release);
@@ -4176,7 +4859,9 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                 if (diag_on) {
                     char msg[224] = {};
                     std::snprintf(msg, sizeof(msg),
-                        "WuWa_GlareBloom_EOTF [diag]: Triggered Before-HUD 3D boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u capture_only=%d",
+                        is_2d_menu
+                            ? "WuWa_GlareBloom_EOTF [diag]: Triggered Before-HUD 2D menu boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u capture_only=%d"
+                            : "WuWa_GlareBloom_EOTF [diag]: Triggered Before-HUD 3D boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u capture_only=%d",
                         static_cast<unsigned long long>(rh),
                         static_cast<unsigned int>(o),
                         static_cast<unsigned int>(n),
@@ -4188,7 +4873,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                 std::lock_guard<std::mutex> dlock(g_det.mutex);
                 g_det.active_native_boosted = false;
                 g_det.boosted_resources.erase(rh);
-                g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+                g_det.RefreshBoostedFastLocked();
             }
             break;
         }
@@ -4218,7 +4903,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     std::lock_guard<std::mutex> dlock(g_det.mutex);
                     g_det.active_native_boosted = false;
                     g_det.boosted_resources.erase(rh);
-                    g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+                    g_det.RefreshBoostedFastLocked();
                 }
                 g_gpu.running_prefg.store(false, std::memory_order_release);
                 break;
@@ -4226,28 +4911,68 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             const bool capture_only = g_screenshot_pending_next_present.load(std::memory_order_acquire);
             const D3D12HeapSnapshot heap_snap = SnapshotD3D12DescriptorHeaps(cmd);
             ScopedAddonDispatch guard;
+            HudlessReplayStats hl_stats{};
+            hl_stats.pruned_consumed = diag_pruned_consumed;
             if (RunEotfOnTarget(cmd, g_queue.load(std::memory_order_acquire), dev, resources[i], n,
                                 /*is_immediate=*/false, capture_only, /*is_pre_ui=*/false,
-                                hudless_replays.empty() ? nullptr : &hudless_replays)) {
+                                hudless_replays.empty() ? nullptr : &hudless_replays,
+                                diag_on ? &hl_stats : nullptr)) {
                 restore_after_barrier_dispatch(n, rh, heap_snap);
                 g_gpu.running_prefg.store(true, std::memory_order_release);
                 if (diag_on) {
-                    char msg[224] = {};
+                    char msg[320] = {};
                     std::snprintf(msg, sizeof(msg),
-                        "WuWa_GlareBloom_EOTF [diag]: Triggered Pre-FG boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u hudless_replays=%zu capture_only=%d",
+                        "WuWa_GlareBloom_EOTF [diag]: Triggered Pre-FG boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u hudless_replays=%zu (uav=%u srv_out=%u copy_in=%u dma=%u bilat=%u pruned=%u) main_uav=%d capture_only=%d",
                         static_cast<unsigned long long>(rh),
                         static_cast<unsigned int>(o),
                         static_cast<unsigned int>(n),
                         diag_h_idx, diag_h_target,
                         hudless_replays.size(),
+                        hl_stats.uav_dispatches,
+                        hl_stats.srv_out_dispatches,
+                        hl_stats.copy_in_dispatches,
+                        hl_stats.dma_copies,
+                        hl_stats.bilateral_runs,
+                        hl_stats.pruned_consumed,
+                        hl_stats.main_used_uav ? 1 : 0,
                         capture_only ? 1 : 0);
                     reshade::log::message(reshade::log::level::info, msg);
+                    static constexpr const char *kPathNames[5] = { "skip", "uav", "srv_out", "copy_in", "dma" };
+                    for (uint32_t li = 0; li < hl_stats.leaf_count && li < 8u; ++li) {
+                        const HudlessLeafDiag &ld = hl_stats.leaves[li];
+                        const char *pname = (ld.path < 5u) ? kPathNames[ld.path] : "unk";
+                        std::snprintf(msg, sizeof(msg),
+                            "WuWa_GlareBloom_EOTF [diag]:   HUDless leaf[%u]: res=0x%llX fmt=%u usage=0x%X state=0x%X first=0x%X bar=%u full=%u snap=0x%llX uav=%u srv=%u path=%s",
+                            li,
+                            static_cast<unsigned long long>(ld.res),
+                            ld.fmt, ld.usage, ld.state, ld.first_state,
+                            static_cast<unsigned int>(ld.barriers),
+                            static_cast<unsigned int>(ld.full_copy),
+                            static_cast<unsigned long long>(ld.snap),
+                            static_cast<unsigned int>(ld.uav_cap),
+                            static_cast<unsigned int>(ld.srv_cap),
+                            pname);
+                        reshade::log::message(reshade::log::level::info, msg);
+                    }
+                    for (const auto &pl : pruned_leaves) {
+                        const char *preason = (pl.prune_reason == 2u) ? "mid_pass_ui_scratch" : "consumed_before_handoff";
+                        std::snprintf(msg, sizeof(msg),
+                            "WuWa_GlareBloom_EOTF [diag]:   HUDless leaf[pruned]: res=0x%llX state=0x%X first=0x%X bar=%u full=%u snap=0x%llX reason=%s",
+                            static_cast<unsigned long long>(pl.res.handle),
+                            static_cast<unsigned int>(pl.state),
+                            static_cast<unsigned int>(pl.first_barrier_state),
+                            static_cast<unsigned int>(pl.barrier_count),
+                            pl.full_copy ? 1u : 0u,
+                            static_cast<unsigned long long>(pl.snapshot_key),
+                            preason);
+                        reshade::log::message(reshade::log::level::info, msg);
+                    }
                 }
             } else {
                 std::lock_guard<std::mutex> dlock(g_det.mutex);
                 g_det.active_native_boosted = false;
                 g_det.boosted_resources.erase(rh);
-                g_det.has_boosted_resources.store(!g_det.boosted_resources.empty(), std::memory_order_relaxed);
+                g_det.RefreshBoostedFastLocked();
             }
             break;
         }
@@ -4263,23 +4988,32 @@ void OnBindRenderTargets(command_list *cmd, uint32_t count, const resource_view 
     if (!IsD3D12Device(dev)) return;
 
     CmdTrack *tr = GetOrCreateTrack(cmd);
-    if (!tr) return;
+    if (!tr || !IsCmdDirectCached(cmd, tr)) return;
 
     tr->curr_rtv_count = 0;
     tr->curr_dsv = dsv;
+    tr->curr_dsv_res = (dsv.handle != 0) ? GetViewResourceHandleAny(dev, dsv, tr) : 0ull;
     tr->curr_res0 = { 0 };
     tr->curr_rtv_fmt = format::unknown;
     tr->rtv_is_fullres_color = false;
+
+    const bool pre_ui_active = PreUIHookActive();
 
     if (count > 0 && rtvs) {
         uint32_t n = (std::min)(count, kMaxTrackedRTVs);
         for (uint32_t i = 0; i < n; ++i) {
             tr->curr_rtvs[i] = rtvs[i];
 #if WUWA_INCLUDE_EOTF
-            if (!EotfPausedForStandalone()) {
-                const uint64_t rh = ResolveViewToRes(dev, rtvs[i]);
-                if (rh) RecordFullResRtvDraw(tr, rh);
+            if (rtvs[i].handle != 0) {
+                const CachedViewInfo vi = ResolveViewInfo(dev, rtvs[i], tr);
+                tr->curr_rtv_res[i] = vi.res;
+                if (vi.is_hdr_2d && !EotfPausedForStandalone())
+                    RecordFullResRtvDraw(tr, vi.res);
+            } else {
+                tr->curr_rtv_res[i] = 0;
             }
+#else
+            tr->curr_rtv_res[i] = (rtvs[i].handle != 0) ? GetViewResourceHandleAny(dev, rtvs[i], tr) : 0ull;
 #endif
         }
         // Trim trailing {0} null RTV handles (e.g. ClearState() passing 8 null RTVs),
@@ -4291,8 +5025,8 @@ void OnBindRenderTargets(command_list *cmd, uint32_t count, const resource_view 
             ++valid_n;
         tr->curr_rtv_count = valid_n;
 
-        if (tr->curr_rtv_count > 0 && tr->curr_rtvs[0].handle) {
-            resource res = dev->get_resource_from_view(tr->curr_rtvs[0]);
+        if (pre_ui_active && tr->curr_rtv_count > 0 && tr->curr_rtvs[0].handle) {
+            const resource res{ tr->curr_rtv_res[0] ? tr->curr_rtv_res[0] : dev->get_resource_from_view(tr->curr_rtvs[0]).handle };
             if (res.handle) {
                 resource_desc rdesc = dev->get_resource_desc(res);
                 if (rdesc.texture.width == g_gpu.bb_width.load(std::memory_order_relaxed) &&
@@ -4309,7 +5043,7 @@ void OnBindRenderTargets(command_list *cmd, uint32_t count, const resource_view 
         }
     }
 
-    if (!PreUIHookActive() || !tr->tracked_from_reset)
+    if (!pre_ui_active || !tr->tracked_from_reset)
         return;
 
     if (tr->pending_post_tonemap) {
@@ -4326,7 +5060,7 @@ bool OnBeginRenderPass(command_list *cmd, uint32_t count, const render_pass_rend
     if (!cmd || !TrackingActive() || !IsD3D12Device(cmd->get_device()))
         return false;
     CmdTrack *tr = GetOrCreateTrack(cmd);
-    if (!tr) return false;
+    if (!tr || !IsCmdDirectCached(cmd, tr)) return false;
     device *dev = cmd->get_device();
     tr->curr_rtv_count = 0;
     tr->curr_res0 = { 0 };
@@ -4336,10 +5070,16 @@ bool OnBeginRenderPass(command_list *cmd, uint32_t count, const render_pass_rend
     for (uint32_t i = 0; i < n; ++i) {
         tr->curr_rtvs[i] = rts[i].view;
 #if WUWA_INCLUDE_EOTF
-        if (!EotfPausedForStandalone()) {
-            const uint64_t rh = ResolveViewToRes(dev, rts[i].view);
-            if (rh) RecordFullResRtvDraw(tr, rh);
+        if (rts[i].view.handle != 0) {
+            const CachedViewInfo vi = ResolveViewInfo(dev, rts[i].view, tr);
+            tr->curr_rtv_res[i] = vi.res;
+            if (vi.is_hdr_2d && !EotfPausedForStandalone())
+                RecordFullResRtvDraw(tr, vi.res);
+        } else {
+            tr->curr_rtv_res[i] = 0;
         }
+#else
+        tr->curr_rtv_res[i] = (rts[i].view.handle != 0) ? GetViewResourceHandleAny(dev, rts[i].view, tr) : 0ull;
 #endif
     }
     while (n > 0 && tr->curr_rtvs[n - 1].handle == 0)
@@ -4349,8 +5089,9 @@ bool OnBeginRenderPass(command_list *cmd, uint32_t count, const render_pass_rend
         ++valid_n;
     tr->curr_rtv_count = valid_n;
     tr->curr_dsv = (ds && ds->view.handle) ? ds->view : resource_view{ 0 };
-    if (tr->curr_rtv_count > 0 && tr->curr_rtvs[0].handle) {
-        resource res = dev->get_resource_from_view(tr->curr_rtvs[0]);
+    tr->curr_dsv_res = (tr->curr_dsv.handle != 0) ? GetViewResourceHandleAny(dev, tr->curr_dsv, tr) : 0ull;
+    if (PreUIHookActive() && tr->curr_rtv_count > 0 && tr->curr_rtvs[0].handle) {
+        const resource res{ tr->curr_rtv_res[0] ? tr->curr_rtv_res[0] : dev->get_resource_from_view(tr->curr_rtvs[0]).handle };
         if (res.handle) {
             resource_desc rdesc = dev->get_resource_desc(res);
             if (rdesc.texture.width == g_gpu.bb_width.load(std::memory_order_relaxed) &&
@@ -4374,6 +5115,7 @@ bool OnEndRenderPass(command_list *cmd) {
     if (CmdTrack *tr = cmd->get_private_data<CmdTrack>()) {
         tr->curr_rtv_count = 0;
         tr->curr_dsv = { 0 };
+        tr->curr_dsv_res = 0;
         tr->curr_res0 = { 0 };
         tr->curr_rtv_fmt = format::unknown;
         tr->rtv_is_fullres_color = false;
@@ -4388,9 +5130,11 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
     if (stages == pipeline_stage::all_ray_tracing) {
         if (TrackingActive()) {
             if (CmdTrack *tr = GetOrCreateTrack(cmd)) {
-                tr->rt_pipeline = pipe;
-                if (pipe.handle)
-                    tr->last_bound_stage = pipeline_stage::all_ray_tracing;
+                if (IsCmdDirectCached(cmd, tr)) {
+                    tr->rt_pipeline = pipe;
+                    if (pipe.handle)
+                        tr->last_bound_stage = pipeline_stage::all_ray_tracing;
+                }
             }
         }
         return;
@@ -4399,9 +5143,11 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
     if ((stages & pipeline_stage::all_graphics) == 0) {
         if ((stages & pipeline_stage::all_compute) != 0 && TrackingActive()) {
             if (CmdTrack *tr = GetOrCreateTrack(cmd)) {
-                tr->comp_pipeline = pipe;
-                if (pipe.handle)
-                    tr->last_bound_stage = pipeline_stage::all_compute;
+                if (IsCmdDirectCached(cmd, tr)) {
+                    tr->comp_pipeline = pipe;
+                    if (pipe.handle)
+                        tr->last_bound_stage = pipeline_stage::all_compute;
+                }
             }
         }
         return;
@@ -4430,7 +5176,7 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
 
     if (!TrackingActive()) return;
     CmdTrack *tr = GetOrCreateTrack(cmd);
-    if (!tr) return;
+    if (!tr || !IsCmdDirectCached(cmd, tr)) return;
 
     if (!effective_pipe.handle) {
         tr->gfx_pipeline = { 0 };
@@ -4547,7 +5293,7 @@ void OnBindDescriptorTables(command_list *cmd, shader_stage stages, pipeline_lay
     if (!IsD3D12Device(dev)) return;
 
     CmdTrack *tr = GetOrCreateTrack(cmd);
-    if (!tr) return;
+    if (!tr || !IsCmdDirectCached(cmd, tr)) return;
 
     if (!layout.handle) {
         if (count > 0 && tables) {
@@ -4622,7 +5368,7 @@ void OnPushConstants(command_list *cmd, shader_stage stages, pipeline_layout lay
     if (!IsD3D12Device(cmd->get_device())) return;
 
     CmdTrack *tr = GetOrCreateTrack(cmd);
-    if (!tr) return;
+    if (!tr || !IsCmdDirectCached(cmd, tr)) return;
 
     if ((stages & shader_stage::all_graphics) != 0) {
         if (tr->gfx_root_layout.handle != layout.handle) {
@@ -4651,7 +5397,7 @@ void OnPushDescriptors(command_list *cmd, shader_stage stages, pipeline_layout l
     if (!IsD3D12Device(cmd->get_device())) return;
 
     CmdTrack *tr = GetOrCreateTrack(cmd);
-    if (!tr) return;
+    if (!tr || !IsCmdDirectCached(cmd, tr)) return;
 
     const bool is_inline = IsInlineRootDescriptorUpdate(update);
 
@@ -4762,11 +5508,12 @@ bool OnCopyResource(command_list *cmd, resource source, resource dest) {
     return false;
 }
 
-bool OnCopyTextureRegion(command_list *cmd, resource source, uint32_t, const subresource_box *,
-                         resource dest, uint32_t, const subresource_box *, filter_mode) {
+bool OnCopyTextureRegion(command_list *cmd, resource source, uint32_t src_subresource, const subresource_box *src_box,
+                         resource dest, uint32_t dst_subresource, const subresource_box *dst_box, filter_mode) {
     if (t_in_addon_dispatch || !cmd || !TrackingActive() || !dest.handle) return false;
     if (IsD3D12Device(cmd->get_device()))
-        RecordFullResCopyWrite(cmd, cmd->get_private_data<CmdTrack>(), source.handle, dest.handle);
+        RecordFullResCopyWrite(cmd, cmd->get_private_data<CmdTrack>(), source.handle, dest.handle,
+                               src_box, dst_box, src_subresource, dst_subresource);
     return false;
 }
 
@@ -4781,13 +5528,17 @@ void OnExecuteCommandList(command_queue *queue, command_list *cmd) {
          g_det.has_executed_transitions.load(std::memory_order_relaxed)) ||
         tr->transitioned_fullres_count > 0) {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
+        g_det.seen_execute_cmd_list = true;
         if (tr->rtv_written_fullres_count > 0 && !g_det.executed_transitions_this_frame.empty()) {
             for (uint32_t wi = 0; wi < tr->rtv_written_fullres_count; ++wi) {
                 const uint64_t active_res = tr->rtv_written_fullres_in_cmd[wi];
                 for (auto it = g_det.executed_transitions_this_frame.begin();
                      it != g_det.executed_transitions_this_frame.end();) {
-                    if (*it != active_res) {
-                        DisqualifyEarlierLocked(*it);
+                    // Never evict an already-verified locked ring buffer across CLs (2-frame-in-flight pipelining
+                    // submits CL(P_next) before Streamline's async Present clears P_prev from executed_transitions),
+                    // and never permanently banish inter-CL candidates to known_midframe_resources.
+                    if (*it != active_res && g_det.locked_ring.find(*it) == g_det.locked_ring.end()) {
+                        DisqualifyEarlierLocked(*it, /*allow_permanent_midframe=*/false);
                         it = g_det.executed_transitions_this_frame.erase(it);
                     } else {
                         ++it;
@@ -4801,8 +5552,9 @@ void OnExecuteCommandList(command_queue *queue, command_list *cmd) {
                      it != g_det.executed_transitions_this_frame.end();) {
                     auto cit = g_det.candidates.find(*it);
                     const bool earlier_is_rtv = (cit != g_det.candidates.end() && cit->second.seen_rtv_write);
-                    if (*it != active_res && !earlier_is_rtv) {
-                        DisqualifyEarlierLocked(*it);
+                    const bool earlier_is_locked = (g_det.locked_ring.find(*it) != g_det.locked_ring.end());
+                    if (*it != active_res && !earlier_is_rtv && !earlier_is_locked) {
+                        DisqualifyEarlierLocked(*it, /*allow_permanent_midframe=*/false);
                         it = g_det.executed_transitions_this_frame.erase(it);
                     } else {
                         ++it;
@@ -4812,7 +5564,8 @@ void OnExecuteCommandList(command_queue *queue, command_list *cmd) {
         }
         for (uint32_t ti = 0; ti < tr->transitioned_fullres_count; ++ti) {
             const uint64_t rh = tr->transitioned_fullres_in_cmd[ti];
-            if (g_det.disqualified_this_frame.find(rh) == g_det.disqualified_this_frame.end()) {
+            if (g_det.disqualified_this_frame.find(rh) == g_det.disqualified_this_frame.end() &&
+                g_det.known_midframe_resources.find(rh) == g_det.known_midframe_resources.end()) {
                 g_det.executed_transitions_this_frame.insert(rh);
                 g_det.has_executed_transitions.store(true, std::memory_order_relaxed);
             }
@@ -4862,38 +5615,71 @@ void UpdateBackbufferInfoFromSwapchain(swapchain *sc) {
 
     g_gpu.bb_color_space.store(static_cast<int>(sc->get_color_space()), std::memory_order_release);
 
+    const uint32_t prev_w = g_gpu.bb_width.load(std::memory_order_relaxed);
+    const uint32_t prev_h = g_gpu.bb_height.load(std::memory_order_relaxed);
+    const uint32_t prev_f = g_gpu.bb_format.load(std::memory_order_relaxed);
+    bool meta_changed = (prev_w == 0 || prev_h == 0 || prev_f == 0);
+
     const resource bb = sc->get_current_back_buffer();
     const resource target_bb = bb.handle ? bb : sc->get_back_buffer(0);
     if (target_bb.handle) {
         const resource_desc bb_desc = dev->get_resource_desc(target_bb);
         if (bb_desc.texture.width >= 64 && bb_desc.texture.height >= 64) {
-            g_gpu.bb_width.store(bb_desc.texture.width, std::memory_order_release);
-            g_gpu.bb_height.store(bb_desc.texture.height, std::memory_order_release);
-            g_gpu.bb_format.store(static_cast<uint32_t>(bb_desc.texture.format), std::memory_order_release);
+            if (bb_desc.texture.width != prev_w ||
+                bb_desc.texture.height != prev_h ||
+                static_cast<uint32_t>(bb_desc.texture.format) != prev_f) {
+                g_gpu.bb_width.store(bb_desc.texture.width, std::memory_order_release);
+                g_gpu.bb_height.store(bb_desc.texture.height, std::memory_order_release);
+                g_gpu.bb_format.store(static_cast<uint32_t>(bb_desc.texture.format), std::memory_order_release);
+                meta_changed = true;
+            }
         }
     }
-
-    bool supports_srv = false;
-    bool supports_uav = false;
-    if (const uint64_t nat = sc->get_native()) {
-        DXGI_SWAP_CHAIN_DESC scd = {};
-        if (SUCCEEDED(reinterpret_cast<IDXGISwapChain *>(nat)->GetDesc(&scd))) {
-            supports_srv = ((scd.BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0);
-            supports_uav = ((scd.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0);
-        }
-    }
-    g_gpu.bb_supports_srv.store(supports_srv, std::memory_order_release);
-    g_gpu.bb_supports_uav.store(supports_uav, std::memory_order_release);
 
 #if WUWA_INCLUDE_EOTF
     const uint32_t bb_count = sc->get_back_buffer_count();
-    std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
-    g_swapchain_backbuffers.clear();
-    for (uint32_t i = 0; i < bb_count; ++i) {
+    uint64_t bbs[16] = {};
+    uint32_t valid_bbs = 0;
+    for (uint32_t i = 0; i < bb_count && valid_bbs < 16u; ++i) {
         const resource r = sc->get_back_buffer(i);
-        if (r.handle) g_swapchain_backbuffers.insert(r.handle);
+        if (r.handle) bbs[valid_bbs++] = r.handle;
+    }
+    bool bbs_changed = false;
+    {
+        std::shared_lock<std::shared_mutex> rlock(g_res_mutex);
+        if (g_swapchain_backbuffers.size() != valid_bbs) {
+            bbs_changed = true;
+        } else {
+            for (uint32_t i = 0; i < valid_bbs; ++i) {
+                if (g_swapchain_backbuffers.find(bbs[i]) == g_swapchain_backbuffers.end()) {
+                    bbs_changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (bbs_changed) {
+        std::unique_lock<std::shared_mutex> rlock(g_res_mutex);
+        g_swapchain_backbuffers.clear();
+        for (uint32_t i = 0; i < valid_bbs; ++i)
+            g_swapchain_backbuffers.insert(bbs[i]);
+        meta_changed = true;
     }
 #endif
+
+    if (meta_changed) {
+        bool supports_srv = false;
+        bool supports_uav = false;
+        if (const uint64_t nat = sc->get_native()) {
+            DXGI_SWAP_CHAIN_DESC scd = {};
+            if (SUCCEEDED(reinterpret_cast<IDXGISwapChain *>(nat)->GetDesc(&scd))) {
+                supports_srv = ((scd.BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0);
+                supports_uav = ((scd.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS) != 0);
+            }
+        }
+        g_gpu.bb_supports_srv.store(supports_srv, std::memory_order_release);
+        g_gpu.bb_supports_uav.store(supports_uav, std::memory_order_release);
+    }
 }
 
 void OnInitSwapchain(swapchain *sc, bool) {
@@ -4928,6 +5714,7 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     g_saw_ui_this_frame.store(false, std::memory_order_release);
 #if WUWA_INCLUDE_EOTF
     g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
+    g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
     g_need_postui_hud_measure.store(false, std::memory_order_release);
     g_hud_apl_cleared.store(true, std::memory_order_release);
@@ -4961,12 +5748,14 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
         g_det.locked_ring.clear();
         g_det.locked_ring_fmt = format::unknown;
         g_det.locked_ring_rtv_only = false;
+        g_det.seen_execute_cmd_list = false;
         ResetMultiHandoffLocked(false);
         g_det.boosted_resources.clear();
-        g_det.has_boosted_resources.store(false, std::memory_order_relaxed);
+        g_det.RefreshBoostedFastLocked();
         g_det.transitioned_this_frame.clear();
         g_det.executed_transitions_this_frame.clear();
         g_det.disqualified_this_frame.clear();
+        g_det.known_midframe_resources.clear();
         g_det.has_transitioned_this_frame.store(false, std::memory_order_relaxed);
         g_det.has_executed_transitions.store(false, std::memory_order_relaxed);
         g_det.boosted_this_native_frame = false;
@@ -5047,6 +5836,7 @@ void OnDestroyDevice(device *dev) {
     g_missed_pre_ui_presents.store(0, std::memory_order_relaxed);
 #if WUWA_INCLUDE_EOTF
     g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
+    g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
     g_need_postui_hud_measure.store(false, std::memory_order_release);
     g_hud_apl_cleared.store(true, std::memory_order_release);
@@ -5059,6 +5849,7 @@ void OnDestroyDevice(device *dev) {
         g_ui_hash_pipelines.clear();
         g_output_hash_pipelines.clear();
         g_compute_pipelines.clear();
+        g_pipe_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
 #if WUWA_INCLUDE_EOTF
@@ -5067,6 +5858,7 @@ void OnDestroyDevice(device *dev) {
         g_fullres_resources.clear();
         g_rtv_to_res.clear();
         g_swapchain_backbuffers.clear();
+        g_view_cache_epoch.fetch_add(1, std::memory_order_release);
     }
     {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
@@ -5074,12 +5866,14 @@ void OnDestroyDevice(device *dev) {
         g_det.locked_ring.clear();
         g_det.locked_ring_fmt = format::unknown;
         g_det.locked_ring_rtv_only = false;
+        g_det.seen_execute_cmd_list = false;
         ResetMultiHandoffLocked(false);
         g_det.boosted_resources.clear();
-        g_det.has_boosted_resources.store(false, std::memory_order_relaxed);
+        g_det.RefreshBoostedFastLocked();
         g_det.transitioned_this_frame.clear();
         g_det.executed_transitions_this_frame.clear();
         g_det.disqualified_this_frame.clear();
+        g_det.known_midframe_resources.clear();
         g_det.has_transitioned_this_frame.store(false, std::memory_order_relaxed);
         g_det.has_executed_transitions.store(false, std::memory_order_relaxed);
         g_det.boosted_this_native_frame = false;
@@ -5268,16 +6062,24 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     {
         std::lock_guard<std::mutex> dlock(g_det.mutex);
         g_det.present_seq++;
-        if (!g_det.transitioned_this_frame.empty() ||
-            !g_det.executed_transitions_this_frame.empty() ||
-            !g_det.disqualified_this_frame.empty()) {
+        // D3D12-only add-on: always score submitted queue transitions so async Streamline generated-frame
+        // OnPresent calls on frame 0 cannot score unsubmitted command-list barriers mid-recording.
+        // Never gate on locked_ring membership: unboosted/late ring siblings (e.g. P1/P2 after partial lock on P0)
+        // must always be scored and cleared here so they join locked_ring cleanly instead of stranding in executed_transitions.
+        const auto &eof_set = g_det.executed_transitions_this_frame;
+        if (!eof_set.empty()) {
+            const bool was_unlocked = g_det.locked_ring.empty();
             bool has_rtv_ready = false;
             bool has_rtv_exact_ready = false;
             bool has_exact_ready = false;
-            for (uint64_t rh : g_det.transitioned_this_frame) {
-                if (g_det.disqualified_this_frame.find(rh) != g_det.disqualified_this_frame.end())
+            for (uint64_t rh : eof_set) {
+                if (g_det.disqualified_this_frame.find(rh) != g_det.disqualified_this_frame.end() ||
+                    g_det.known_midframe_resources.find(rh) != g_det.known_midframe_resources.end())
                     continue;
-                auto &cand = g_det.candidates[rh];
+                auto cit = g_det.candidates.find(rh);
+                if (cit == g_det.candidates.end())
+                    continue;
+                auto &cand = cit->second;
                 if (cand.last_frame != g_det.frame_id) {
                     cand.last_frame = g_det.frame_id;
                     cand.clean_eofs++;
@@ -5292,12 +6094,33 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                     }
                 }
             }
+            if (!was_unlocked && g_det.presents_without_prefg >= 8 && (has_rtv_ready || has_exact_ready)) {
+                bool old_ring_seen = false;
+                for (uint64_t rh : eof_set) {
+                    if (g_det.locked_ring.find(rh) != g_det.locked_ring.end()) {
+                        old_ring_seen = true;
+                        break;
+                    }
+                }
+                if (!old_ring_seen) {
+                    g_det.locked_ring.clear();
+                    g_det.locked_ring_fmt = format::unknown;
+                    g_det.locked_ring_rtv_only = false;
+                    g_det.known_midframe_resources.clear();
+                    ResetMultiHandoffLocked(false);
+                }
+            }
+            const bool unlocking_now = g_det.locked_ring.empty();
             const bool require_rtv = g_det.locked_ring_rtv_only || has_rtv_ready;
             const bool require_exact = require_rtv ? has_rtv_exact_ready : has_exact_ready;
-            for (uint64_t rh : g_det.transitioned_this_frame) {
-                if (g_det.disqualified_this_frame.find(rh) != g_det.disqualified_this_frame.end())
+            for (uint64_t rh : eof_set) {
+                if (g_det.disqualified_this_frame.find(rh) != g_det.disqualified_this_frame.end() ||
+                    g_det.known_midframe_resources.find(rh) != g_det.known_midframe_resources.end())
                     continue;
-                const auto &cand = g_det.candidates[rh];
+                auto cit = g_det.candidates.find(rh);
+                if (cit == g_det.candidates.end())
+                    continue;
+                const auto &cand = cit->second;
                 if (cand.clean_eofs >= 2 &&
                     g_det.locked_ring.size() < ProxyDetectorState::kMaxProxyRingBuffers &&
                     (!require_rtv || cand.seen_rtv_write) &&
@@ -5320,6 +6143,36 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                     }
                 }
             }
+            // When the first anchor buffer locks at clean_eofs >= 2, admit its sibling ring buffers
+            // that already survived an earlier full frame cleanly (clean_eofs >= 1, zero mid-frame writes).
+            if (unlocking_now && !g_det.locked_ring.empty()) {
+                for (const auto &kv : g_det.candidates) {
+                    const uint64_t sib_rh = kv.first;
+                    const auto &sib = kv.second;
+                    if (g_det.locked_ring.size() >= ProxyDetectorState::kMaxProxyRingBuffers)
+                        break;
+                    if (g_det.disqualified_this_frame.find(sib_rh) != g_det.disqualified_this_frame.end() ||
+                        g_det.known_midframe_resources.find(sib_rh) != g_det.known_midframe_resources.end())
+                        continue;
+                    if (sib.clean_eofs >= 1 &&
+                        (!g_det.locked_ring_rtv_only || sib.seen_rtv_write) &&
+                        (!require_exact || sib.exact_bbf_match) &&
+                        g_det.locked_ring_fmt == sib.norm_fmt) {
+                        const bool added = g_det.locked_ring.insert(sib_rh).second;
+                        if (added && IsEotfDiagLogActive()) {
+                            char msg[192] = {};
+                            std::snprintf(msg, sizeof(msg),
+                                "WuWa_GlareBloom_EOTF [diag]: Locked sibling proxy res=0x%llX fmt=%u rtv_only=%d ring_sz=%zu",
+                                static_cast<unsigned long long>(sib_rh),
+                                static_cast<unsigned int>(sib.norm_fmt),
+                                g_det.locked_ring_rtv_only ? 1 : 0,
+                                g_det.locked_ring.size());
+                            reshade::log::message(reshade::log::level::info, msg);
+                        }
+                    }
+                }
+            }
+            UpdateRingOwnsPreUiEotfLocked();
             g_det.frame_id++;
             g_det.transitioned_this_frame.clear();
             g_det.executed_transitions_this_frame.clear();
@@ -5331,14 +6184,19 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             // only clear in pure-UAV fallback where RecordFullResRtvDraw does not run.
             if (!g_det.locked_ring_rtv_only && !g_det.boosted_resources.empty()) {
                 g_det.boosted_resources.clear();
-                g_det.has_boosted_resources.store(false, std::memory_order_relaxed);
+                g_det.RefreshBoostedFastLocked();
             }
+        } else if (!g_det.disqualified_this_frame.empty() && g_det.presents_without_prefg >= 8) {
+            g_det.disqualified_this_frame.clear();
+            g_det.transitioned_this_frame.clear();
+            g_det.has_transitioned_this_frame.store(false, std::memory_order_relaxed);
         }
 
         if (EotfPausedForStandalone()) {
             g_gpu.running_prefg.store(false, std::memory_order_release);
             g_gpu.running_preui_eotf.store(false, std::memory_order_release);
             g_ran_pre_ui_eotf_this_frame.store(false, std::memory_order_release);
+            g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
             g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
             g_need_postui_hud_measure.store(false, std::memory_order_release);
             return;
@@ -5346,6 +6204,7 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
 
         const int timing = g_eotf_hook_timing_fast.load(std::memory_order_acquire);
         const bool ran_preui_eotf = g_ran_pre_ui_eotf_this_frame.exchange(false, std::memory_order_acq_rel);
+        g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
         if (timing == 2) {
             // Before HUD (3D World Only): EOTF Boost runs only inside ExecutePreUIPasses on the 3D buffer.
             use_standard = false;
@@ -5367,11 +6226,12 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                 int idle = g_preui_eotf_idle_presents.load(std::memory_order_relaxed);
                 if (idle < 1000)
                     g_preui_eotf_idle_presents.store(++idle, std::memory_order_relaxed);
-                if (idle >= kPresentFallbackDebounceFrames) {
+                if (idle >= 24) {
                     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
                     g_need_postui_hud_measure.store(false, std::memory_order_release);
                     need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
-                } else if (g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel)) {
+                } else if (!g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) &&
+                           g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel)) {
                     need_postui_bb_measure = true;
                 }
             }
@@ -5384,6 +6244,11 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
             g_need_postui_hud_measure.store(false, std::memory_order_release);
             need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
+            if (!g_det.boosted_resources.empty() || g_det.active_native_ring_res != 0) {
+                g_det.boosted_resources.clear();
+                g_det.RefreshBoostedFastLocked();
+                ResetMultiHandoffLocked(true);
+            }
         } else {
             g_gpu.running_preui_eotf.store(false, std::memory_order_release);
             g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
@@ -5723,6 +6588,7 @@ bool SliderIntWithReset(const char *label, int &val, int default_val,
 }
 
 bool HotkeyPicker(const char *label, int &vk_code, const char *tooltip, bool &any_active) {
+    static ImGuiID s_active_id = 0;
     static int s_last_key_held = 0;
     bool changed = false;
     const char *disp = Tr(label);
@@ -5730,6 +6596,7 @@ bool HotkeyPicker(const char *label, int &vk_code, const char *tooltip, bool &an
     char wlabel[256] = {};
     std::snprintf(wlabel, sizeof(wlabel), "%s###hk", disp);
     ImGui::PushID(label);
+    const ImGuiID item_id = ImGui::GetID(wlabel);
 
     const char *key_name = Tr(GetKeyName(vk_code));
     char buf[64] = {};
@@ -5744,6 +6611,10 @@ bool HotkeyPicker(const char *label, int &vk_code, const char *tooltip, bool &an
         ImGuiInputTextFlags_ReadOnly | ImGuiInputTextFlags_NoUndoRedo | ImGuiInputTextFlags_NoHorizontalScroll);
 
     if (ImGui::IsItemActive()) {
+        if (s_active_id != item_id) {
+            s_active_id = item_id;
+            s_last_key_held = 0;
+        }
         any_active = true;
         int pressed = GetLastKeyPressedImGui();
         if (pressed != 0 && pressed != s_last_key_held) {
@@ -5758,6 +6629,9 @@ bool HotkeyPicker(const char *label, int &vk_code, const char *tooltip, bool &an
         } else if (pressed == 0) {
             s_last_key_held = 0;
         }
+    } else if (s_active_id == item_id) {
+        s_active_id = 0;
+        s_last_key_held = 0;
     }
     HelpTooltip(tooltip);
 
@@ -6155,13 +7029,22 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
 
             static const char *kTimingModes[] = {
                 "Automatic (Before Frame Gen)",
-                "Force Standard (After Frame Gen)",
-                "Before HUD (3D World Only - Unboosted HUD)"
+                "Before HUD (3D World Only - Fastest)",
+                "Force Standard (After Frame Gen)"
             };
-            changed |= ComboWithReset("Hook Timing", g_eotf_cfg.hook_timing, kEotfDefaults.hook_timing,
-                                      kTimingModes, 3,
-                                      "Automatic runs 1x per native frame before DLSS Frame Generation (falls back to Standard if needed).\n"
-                                      "Before HUD (3D World Only) boosts only the 3D scene while keeping the HUD unboosted, measures Post-UI HUD APL for full ABL awareness with zero 3D cut lag, and leaves 2D menus and pre-rendered videos untouched.");
+            // Preserve saved INI values (0=Automatic, 1=Force Standard, 2=Before HUD) while ordering
+            // the menu as Automatic (default), Before HUD (fastest), Force Standard (slowest fallback).
+            int timing_ui_idx = (g_eotf_cfg.hook_timing == 2) ? 1 : ((g_eotf_cfg.hook_timing == 1) ? 2 : 0);
+            const int def_timing_ui_idx = (kEotfDefaults.hook_timing == 2) ? 1 : ((kEotfDefaults.hook_timing == 1) ? 2 : 0);
+            if (ComboWithReset("Hook Timing", timing_ui_idx, def_timing_ui_idx,
+                               kTimingModes, 3,
+                               "Performance order (fastest to slowest):\n"
+                               "1. Before HUD (3D World Only) - Fastest (1 pass per native frame). Boosts only the 3D world; the HUD is NOT boosted (gives 3D more panel ABL headroom while keeping full ABL awareness, and leaves 2D menus & pre-rendered videos untouched).\n"
+                               "2. Automatic (Before Frame Gen) - Default. Boosts 3D + HUD + menus once per native frame before DLSS Frame Gen (2 in-place passes; much faster than After Frame Gen at 3x/4x FG, with automatic Standard fallback when FG is off).\n"
+                               "3. Force Standard (After Frame Gen) - Slowest fallback. Runs after Frame Gen on every displayed frame (3-4 passes per native frame at 3x/4x FG).")) {
+                g_eotf_cfg.hook_timing = (timing_ui_idx == 1) ? 2 : ((timing_ui_idx == 2) ? 1 : 0);
+                changed = true;
+            }
 
             changed |= CheckboxWithReset("Hide Boost in ReShade Screenshots", g_eotf_cfg.exclude_from_screenshots, kEotfDefaults.exclude_from_screenshots,
                 "Keeps RenoDX and eye-glare in your ReShade screenshots while leaving out monitor brightness boost so Before/After shots look natural on other displays.");
@@ -6276,11 +7159,19 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
                     const float bps = g_gpu.ui_boosts_per_sec.load(std::memory_order_acquire);
                     const float pps = g_gpu.ui_presents_per_sec.load(std::memory_order_acquire);
                     const float gms = g_gpu.ui_gpu_pass_ms.load(std::memory_order_acquire);
-                    char gpu_buf[32] = {};
-                    if (gms >= 0.0f)
-                        std::snprintf(gpu_buf, sizeof(gpu_buf), "%.2f ms", static_cast<double>(gms));
-                    else
+                    char gpu_buf[64] = {};
+                    if (gms >= 0.0f) {
+                        if (pps >= 1.0f && bps >= 0.5f) {
+                            const double ms_per_pres = static_cast<double>(gms) * (static_cast<double>(bps) / static_cast<double>(pps));
+                            const double gpu_pct = static_cast<double>(gms) * static_cast<double>(bps) * 0.1;
+                            std::snprintf(gpu_buf, sizeof(gpu_buf), "%.2f ms/call (%.2f ms/pres, %.1f%%)",
+                                          static_cast<double>(gms), ms_per_pres, gpu_pct);
+                        } else {
+                            std::snprintf(gpu_buf, sizeof(gpu_buf), "%.2f ms/call", static_cast<double>(gms));
+                        }
+                    } else {
                         std::snprintf(gpu_buf, sizeof(gpu_buf), "--");
+                    }
                     ImGui::TextDisabled(Tr("Stage: %s | Boosts/s: %.1f | Presents/s: %.1f | GPU: %s"),
                                         Tr(stage_label),
                                         static_cast<double>(bps),
@@ -6446,6 +7337,8 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
         g_eotf_cfg = kEotfDefaults;
         g_eotf_cfg.hotkey_eotf = saved_eotf_hk;
 #endif
+        if (g_cfg.sync_renodx)
+            UpdateRenoDXSyncLocked(true);
         changed = true;
     }
     HelpTooltip("Resets all add-on settings to recommended defaults while preserving your keyboard hotkeys.");
@@ -6458,7 +7351,9 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
     }
 }
 
-} // namespace
+} // namespace wuwa_glare_internal
+
+using namespace wuwa_glare_internal;
 
 // ============================================================================
 // DLL Entry Point

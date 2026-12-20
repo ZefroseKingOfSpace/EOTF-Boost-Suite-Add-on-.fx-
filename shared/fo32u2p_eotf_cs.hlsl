@@ -2381,6 +2381,8 @@ void CS_InverseBoostForScreenshot(uint3 threadID : SV_GroupThreadID, uint3 dispa
 
     if (EffectiveInputMode == APL_MODE_PQ)
         outColor = saturate(SanitizeFiniteRGB(outColor));
+    else if (EffectiveInputMode == APL_MODE_RENODX_PREUI)
+        outColor = ClampScRGBFP16Safe(ScRGB709ToPreUICore(outColor, PreUIWhiteNits, PreUIGamma));
     else
         outColor = ClampScRGBFP16Safe(outColor);
 

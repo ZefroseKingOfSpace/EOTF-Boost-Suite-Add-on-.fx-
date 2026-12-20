@@ -4,7 +4,7 @@
     Self-Contained Edition (Zero #include) | Fast/Full Modes | Wall-Clock Timing
     ===========================================================================
     Calibrated specifically for Gigabyte AORUS FO32U2P (Peak 1000, Firmware F06)
-    running with Windows HDR Calibration (0 / 1080 / 1080) and RenoDX / DLSS:
+    running with HDR10 PQ or Windows scRGB (1000-nit Peak 1000 defaults, RenoDX / DLSS):
       - Zero #include dependencies (self-contained ReShade helpers, no depth bind)
       - Single canonical technique EOTF_Boost_FO32U2P_F06_v3 with a top-of-menu
         Boost Quality Mode selector (Fast skips highlight contrast passes with
@@ -22,7 +22,7 @@
         updates/sec across 45-240 FPS), unclamped log-gain temporal smoothing,
         and wall-clock neural pan-motion decay
       - Plain-English uncluttered UI (Per-Brightness-Level Fine Tuning, Optional
-        HDR Sharpening, Compare & Warning Tools, and Advanced collapsed by default)
+        HDR Sharpening, Compare & Stats Tools, and Advanced collapsed by default)
       - Strict DX11 (SM 5.0) & DX12 (SM 6.0 HLSL 2021) compliance (zero vector
         ternaries, unsigned shift operands)
     NOTE: Compile-verified offline via ReShade FX codegen + Windows SDK fxc.exe
@@ -40,7 +40,7 @@
       7. Live APL Measurement & Solver Passes
       8. OSD Rendering
       9. Highlight Detail Recovery Passes (Full Mode Only)
-     10. Optional Neural Sharpening, Dual Output Passes & Dual Techniques
+     10. Optional HDR Sharpening & Single Canonical Output Technique
 */
 
 // Zero-#include self-contained ReShade FX helpers (no DepthBuffer binding).
