@@ -240,6 +240,22 @@ bool IsKnownWuWaOutputHash(uint32_t h) {
     return false;
 }
 
+#if WUWA_INCLUDE_EOTF
+// Verified Wuthering Waves MediaPlayer video-decode pixel shader CRC32 hashes
+// (2 native UE4 DXIL hashes + 2 RenoDX VideoPost replacement DXIL hashes; zero per-frame cost at OnInitPipeline).
+constexpr uint32_t kWuWaVideoShaderHashes[] = {
+    0x2065A2FCu, 0x44AEF13Du, // Native UE4 MediaPlayer video decode PS
+    0x2E4C7D63u, 0x6288518Cu  // RenoDX VideoPost replacement DXIL
+};
+
+bool IsKnownWuWaVideoHash(uint32_t h) {
+    for (uint32_t k : kWuWaVideoShaderHashes) {
+        if (k == h) return true;
+    }
+    return false;
+}
+#endif
+
 // ============================================================================
 // Settings & Live Sync Structs
 // ============================================================================
@@ -542,7 +558,7 @@ struct __declspec(uuid("D9A17C4E-3B25-4F81-A612-8C4E91B20F37")) CmdTrack {
 
     static constexpr uint32_t kLocalCacheSlots = 8;
     std::array<uint64_t, kLocalCacheSlots> pipe_cache_key{};
-    std::array<uint8_t, kLocalCacheSlots>  pipe_cache_flags{}; // bit 0=blended, 1=UI hash, 2=Output hash, 3=Compute PSO
+    std::array<uint8_t, kLocalCacheSlots>  pipe_cache_flags{}; // bit 0=blended, 1=UI hash, 2=Output hash, 3=Compute PSO, 4=Video decode hash
     uint64_t pipe_cache_epoch = 0;
 
     bool     pending_post_tonemap = false;
@@ -711,6 +727,7 @@ std::atomic<bool> g_ran_fp16_preui_eotf_this_frame{ false };
 std::atomic<int>  g_preui_eotf_idle_presents{ 0 };
 std::atomic<bool> g_need_postui_hud_measure{ false };
 std::atomic<bool> g_hud_apl_cleared{ true };
+std::atomic<uint64_t> g_last_video_decode_ms{ 0 };
 #else
 std::atomic<bool> g_yield_to_unified_addon{ false };
 #endif
@@ -726,6 +743,9 @@ std::unordered_set<uint64_t> g_blended_pipelines;
 std::unordered_set<uint64_t> g_ui_hash_pipelines;
 std::unordered_set<uint64_t> g_output_hash_pipelines;
 std::unordered_set<uint64_t> g_compute_pipelines;
+#if WUWA_INCLUDE_EOTF
+std::unordered_set<uint64_t> g_video_hash_pipelines;
+#endif
 std::atomic<uint64_t>        g_pipe_cache_epoch{ 1 };
 
 std::shared_mutex                             g_native_bloom_mutex;
@@ -2132,6 +2152,8 @@ struct ProxyDetectorState {
     uint64_t active_native_last_frame_id = 0;
     uint64_t active_native_last_ms = 0;
     bool     active_native_boosted = false;
+    bool     active_native_video_mode = false;
+    std::atomic<bool> active_native_video_mode_fast{ false };
     uint32_t learned_handoffs_per_frame = 1;
     uint32_t stable_lower_handoff_frames = 0;
     uint32_t stable_higher_handoff_frames = 0;
@@ -2244,6 +2266,8 @@ void ResetMultiHandoffLocked(bool keep_learned = false) {
     g_det.active_native_last_frame_id = 0;
     g_det.active_native_last_ms = 0;
     g_det.active_native_boosted = false;
+    g_det.active_native_video_mode = false;
+    g_det.active_native_video_mode_fast.store(false, std::memory_order_release);
     if (!keep_learned) {
         g_det.learned_handoffs_per_frame = 1;
         g_det.stable_lower_handoff_frames = 0;
@@ -2262,6 +2286,18 @@ uint64_t GetEotfSteadyNowMs() {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - g_gpu.eotf_start_time).count();
     return static_cast<uint64_t>(ms < 0 ? 0 : ms) + 1ull;
+}
+
+constexpr uint64_t kVideoDecodeHoldMs = 200ull; // Bridges 24/30/60 FPS video decode intervals across 60-120+ native FPS
+
+inline bool IsVideoPlaybackActive() {
+    const uint64_t last_ms = g_last_video_decode_ms.load(std::memory_order_acquire);
+    if (last_ms == 0) return false;
+    const uint64_t now_ms = GetEotfSteadyNowMs();
+    if (now_ms >= last_ms && (now_ms - last_ms) <= kVideoDecodeHoldMs)
+        return true;
+    g_last_video_decode_ms.store(0, std::memory_order_release);
+    return false;
 }
 
 bool IsEotfDiagLogActive() {
@@ -2807,7 +2843,9 @@ void RecordFullResCopyWrite(command_list *cmd, CmdTrack *tr, uint64_t source_han
 
     if (source_handle != 0) {
         const bool may_taint = g_det.MayBeBoostedFast(source_handle);
-        const bool may_derive = (eotf_timing == 0) &&
+        const bool track_derived = (eotf_timing == 0) ||
+            (eotf_timing == 2 && g_det.active_native_video_mode_fast.load(std::memory_order_acquire));
+        const bool may_derive = track_derived &&
             (source_handle == g_det.active_native_ring_res_fast.load(std::memory_order_relaxed) ||
              g_det.MayBeDerivedFast(source_handle));
         if (may_taint || may_derive) {
@@ -2830,7 +2868,8 @@ void RecordFullResCopyWrite(command_list *cmd, CmdTrack *tr, uint64_t source_han
                         ResetMultiHandoffLocked(false);
                     }
                     tainted = true;
-                } else if (eotf_timing == 0 && !g_det.active_native_boosted && g_det.active_native_ring_res != 0 &&
+                } else if ((eotf_timing == 0 || (eotf_timing == 2 && g_det.active_native_video_mode)) &&
+                           !g_det.active_native_boosted && g_det.active_native_ring_res != 0 &&
                            g_det.learned_handoffs_per_frame >= 2u) {
                     uint64_t snap_key = 0;
                     bool copy_is_full = is_full_copy;
@@ -3913,6 +3952,9 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
     bool is_ui_hash = false;
     bool is_output_hash = false;
     bool is_compute = false;
+#if WUWA_INCLUDE_EOTF
+    bool is_video_hash = false;
+#endif
     int ps_idx = -1;
     uint32_t ps_hash = 0;
 
@@ -3934,16 +3976,27 @@ void OnInitPipeline(device *dev, pipeline_layout layout, uint32_t subobject_coun
                     is_ui_hash = true;
                 if (IsKnownWuWaOutputHash(ps_hash))
                     is_output_hash = true;
+#if WUWA_INCLUDE_EOTF
+                if (IsKnownWuWaVideoHash(ps_hash))
+                    is_video_hash = true;
+#endif
             }
         }
     }
 
-    if (is_blended || is_ui_hash || is_output_hash || is_compute) {
+    if (is_blended || is_ui_hash || is_output_hash || is_compute
+#if WUWA_INCLUDE_EOTF
+        || is_video_hash
+#endif
+        ) {
         std::unique_lock<std::shared_mutex> lock(g_pipe_mutex);
         if (is_blended) g_blended_pipelines.insert(pipe.handle);
         if (is_ui_hash) g_ui_hash_pipelines.insert(pipe.handle);
         if (is_output_hash) g_output_hash_pipelines.insert(pipe.handle);
         if (is_compute) g_compute_pipelines.insert(pipe.handle);
+#if WUWA_INCLUDE_EOTF
+        if (is_video_hash) g_video_hash_pipelines.insert(pipe.handle);
+#endif
         g_pipe_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
@@ -4000,7 +4053,11 @@ void OnDestroyPipeline(device *dev, pipeline pipe) {
             (g_blended_pipelines.erase(pipe.handle) > 0) |
             (g_ui_hash_pipelines.erase(pipe.handle) > 0) |
             (g_output_hash_pipelines.erase(pipe.handle) > 0) |
-            (g_compute_pipelines.erase(pipe.handle) > 0);
+            (g_compute_pipelines.erase(pipe.handle) > 0)
+#if WUWA_INCLUDE_EOTF
+            | (g_video_hash_pipelines.erase(pipe.handle) > 0)
+#endif
+            ;
         if (removed_any)
             g_pipe_cache_epoch.fetch_add(1, std::memory_order_release);
     }
@@ -4366,6 +4423,9 @@ uint8_t GetPipelineFlagsCached(CmdTrack *tr, pipeline pipe) {
         if (g_ui_hash_pipelines.find(pipe.handle) != g_ui_hash_pipelines.end()) f |= 2u;
         if (g_output_hash_pipelines.find(pipe.handle) != g_output_hash_pipelines.end()) f |= 4u;
         if (g_compute_pipelines.find(pipe.handle) != g_compute_pipelines.end()) f |= 8u;
+#if WUWA_INCLUDE_EOTF
+        if (g_video_hash_pipelines.find(pipe.handle) != g_video_hash_pipelines.end()) f |= 16u;
+#endif
     }
     if (tr->pipe_cache_epoch == g_pipe_cache_epoch.load(std::memory_order_acquire)) {
         tr->pipe_cache_key[slot] = pipe.handle;
@@ -4382,7 +4442,7 @@ bool ExecutePreUIPasses(command_list *cmd, device *dev, resource target_res, for
             ran_any = true;
     }
 #if WUWA_INCLUDE_EOTF
-    if (EotfPreUIActive() && !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire)) {
+    if (EotfPreUIActive() && !g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) && !IsVideoPlaybackActive()) {
         const bool shot_armed = g_screenshot_pending_next_present.load(std::memory_order_acquire);
         if (RunEotfOnTarget(cmd, q, dev, target_res, target_state, /*is_immediate=*/false, shot_armed, /*is_pre_ui=*/true)) {
             if (CmdTrack *tr = cmd ? cmd->get_private_data<CmdTrack>() : nullptr)
@@ -4499,7 +4559,9 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
 
     // Track actual D3D12 write-state entry on the active proxy ring buffer so snapshot_key only
     // increments when the GPU can genuinely modify pixels (not on bare OMSetRenderTargets binds).
-    const uint64_t active_ring_fast = (eotf_timing == 0)
+    const bool track_prefg_copies = (eotf_timing == 0) ||
+        (eotf_timing == 2 && g_det.active_native_video_mode_fast.load(std::memory_order_acquire));
+    const uint64_t active_ring_fast = track_prefg_copies
         ? g_det.active_native_ring_res_fast.load(std::memory_order_relaxed) : 0ull;
     if (active_ring_fast != 0) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -4525,7 +4587,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
 
     // Keep exact D3D12 resource states updated for tracked pre-final HUDless derived copies
     // BEFORE filtering out copy/non-handoff barriers (lock-free seqlock pre-filter avoids mutex on 99.9% of barriers).
-    if (eotf_timing == 0 && g_det.has_derived_copies.load(std::memory_order_relaxed)) {
+    if (track_prefg_copies && g_det.has_derived_copies.load(std::memory_order_relaxed)) {
         bool any_derived = false;
         for (uint32_t i = 0; i < count; ++i) {
             if (g_det.MayBeDerivedFast(resources[i].handle)) {
@@ -4627,6 +4689,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
         bool diag_skip_boosted = false;
         bool diag_skip_non_rtv = false;
         bool diag_wait_final = false;
+        bool diag_video_boost = false;
         uint32_t diag_h_idx = 0;
         uint32_t diag_h_target = 1;
         uint32_t diag_promoted_n = 0;
@@ -4695,6 +4758,9 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                         g_det.SetActiveNativeRingResLocked(rh);
                         g_det.active_native_handoff_idx = 0;
                         g_det.active_native_boosted = false;
+                        const bool vid_active = (eotf_timing == 2) && IsVideoPlaybackActive();
+                        g_det.active_native_video_mode = vid_active;
+                        g_det.active_native_video_mode_fast.store(vid_active, std::memory_order_release);
                         g_det.pending_derived_copies.clear();
                         g_det.derived_to_root.clear();
                         g_det.RefreshDerivedFastLocked();
@@ -4717,7 +4783,8 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                         ? !already_boosted
                         : (!g_det.boosted_this_native_frame && !already_boosted);
 
-                    if (eotf_timing == 2) {
+                    const bool before_hud_video = (eotf_timing == 2) && g_det.active_native_video_mode && (diag_h_target >= 2u);
+                    if (eotf_timing == 2 && !before_hud_video) {
                         if (diag_h_idx == 1u && gate_ok) {
                             g_det.active_native_boosted = true;
                             g_det.boosted_this_native_frame = true;
@@ -4739,6 +4806,7 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                             g_det.presents_without_prefg = 0;
                             g_det.allow_standard_fallback = false;
                             action = BarrierAction::PreFgFinalBoost;
+                            diag_video_boost = before_hud_video;
 
                             auto pit = g_det.pending_derived_copies.find(rh);
                             if (pit != g_det.pending_derived_copies.end()) {
@@ -4906,6 +4974,8 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     g_det.RefreshBoostedFastLocked();
                 }
                 g_gpu.running_prefg.store(false, std::memory_order_release);
+                if (diag_video_boost)
+                    g_gpu.running_preui_eotf.store(false, std::memory_order_release);
                 break;
             }
             const bool capture_only = g_screenshot_pending_next_present.load(std::memory_order_acquire);
@@ -4913,16 +4983,29 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
             ScopedAddonDispatch guard;
             HudlessReplayStats hl_stats{};
             hl_stats.pruned_consumed = diag_pruned_consumed;
-            if (RunEotfOnTarget(cmd, g_queue.load(std::memory_order_acquire), dev, resources[i], n,
+            command_queue *q = g_queue.load(std::memory_order_acquire);
+            if (RunEotfOnTarget(cmd, q, dev, resources[i], n,
                                 /*is_immediate=*/false, capture_only, /*is_pre_ui=*/false,
                                 hudless_replays.empty() ? nullptr : &hudless_replays,
                                 diag_on ? &hl_stats : nullptr)) {
-                restore_after_barrier_dispatch(n, rh, heap_snap);
-                g_gpu.running_prefg.store(true, std::memory_order_release);
+                if (diag_video_boost) {
+                    g_need_postui_hud_measure.store(false, std::memory_order_release);
+                    if (!g_hud_apl_cleared.load(std::memory_order_acquire))
+                        RunHudAplMeasureOnTarget(cmd, q, dev, resources[i], n, 2u);
+                    restore_after_barrier_dispatch(n, rh, heap_snap);
+                    g_ran_pre_ui_eotf_this_frame.store(true, std::memory_order_release);
+                    g_gpu.running_preui_eotf.store(true, std::memory_order_release);
+                    g_gpu.running_prefg.store(false, std::memory_order_release);
+                } else {
+                    restore_after_barrier_dispatch(n, rh, heap_snap);
+                    g_gpu.running_prefg.store(true, std::memory_order_release);
+                }
                 if (diag_on) {
                     char msg[320] = {};
                     std::snprintf(msg, sizeof(msg),
-                        "WuWa_GlareBloom_EOTF [diag]: Triggered Pre-FG boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u hudless_replays=%zu (uav=%u srv_out=%u copy_in=%u dma=%u bilat=%u pruned=%u) main_uav=%d capture_only=%d",
+                        diag_video_boost
+                            ? "WuWa_GlareBloom_EOTF [diag]: Triggered Before-HUD Video Post-UI boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u hudless_replays=%zu (uav=%u srv_out=%u copy_in=%u dma=%u bilat=%u pruned=%u) main_uav=%d capture_only=%d"
+                            : "WuWa_GlareBloom_EOTF [diag]: Triggered Pre-FG boost res=0x%llX old=0x%X new=0x%X handoff=%u/%u hudless_replays=%zu (uav=%u srv_out=%u copy_in=%u dma=%u bilat=%u pruned=%u) main_uav=%d capture_only=%d",
                         static_cast<unsigned long long>(rh),
                         static_cast<unsigned int>(o),
                         static_cast<unsigned int>(n),
@@ -5195,6 +5278,11 @@ void OnBindPipeline(command_list *cmd, pipeline_stage stages, pipeline pipe) {
 
     tr->gfx_pipeline = effective_pipe;
     tr->last_bound_stage = pipeline_stage::all_graphics;
+
+#if WUWA_INCLUDE_EOTF
+    if ((pflags & 16u) != 0)
+        g_last_video_decode_ms.store(GetEotfSteadyNowMs(), std::memory_order_release);
+#endif
 
     if (!PreUIHookActive() || !tr->tracked_from_reset)
         return;
@@ -5718,6 +5806,7 @@ void OnDestroySwapchain(swapchain *sc, bool resize) {
     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
     g_need_postui_hud_measure.store(false, std::memory_order_release);
     g_hud_apl_cleared.store(true, std::memory_order_release);
+    g_last_video_decode_ms.store(0, std::memory_order_release);
     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
 #endif
 
@@ -5840,6 +5929,7 @@ void OnDestroyDevice(device *dev) {
     g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
     g_need_postui_hud_measure.store(false, std::memory_order_release);
     g_hud_apl_cleared.store(true, std::memory_order_release);
+    g_last_video_decode_ms.store(0, std::memory_order_release);
     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
 #endif
 
@@ -5849,6 +5939,9 @@ void OnDestroyDevice(device *dev) {
         g_ui_hash_pipelines.clear();
         g_output_hash_pipelines.clear();
         g_compute_pipelines.clear();
+#if WUWA_INCLUDE_EOTF
+        g_video_hash_pipelines.clear();
+#endif
         g_pipe_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
@@ -6206,11 +6299,13 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
         const bool ran_preui_eotf = g_ran_pre_ui_eotf_this_frame.exchange(false, std::memory_order_acq_rel);
         g_ran_fp16_preui_eotf_this_frame.store(false, std::memory_order_release);
         if (timing == 2) {
-            // Before HUD (3D World Only): EOTF Boost runs only inside ExecutePreUIPasses on the 3D buffer.
+            // Before HUD (3D World Only): EOTF Boost runs on the 3D buffer while 1/1 menus and
+            // full-screen pre-rendered videos auto-boost Post-UI (via Handoff #N with FG, or Standard Present without FG).
             use_standard = false;
             was_prefg = false;
             g_det.allow_standard_fallback = false;
             g_gpu.running_prefg.store(false, std::memory_order_release);
+            const bool ring_owns = g_det.ring_owns_preui_eotf.load(std::memory_order_acquire);
             if (!EotfActive()) {
                 g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
                 g_gpu.running_preui_eotf.store(false, std::memory_order_release);
@@ -6219,9 +6314,15 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             } else if (ran_preui_eotf) {
                 g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
                 g_gpu.running_preui_eotf.store(true, std::memory_order_release);
-                if (!g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) &&
+                if (!ring_owns &&
                     g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel))
                     need_postui_bb_measure = true;
+            } else if (!ring_owns && IsVideoPlaybackActive()) {
+                use_standard = true;
+                g_preui_eotf_idle_presents.store(0, std::memory_order_relaxed);
+                g_gpu.running_preui_eotf.store(true, std::memory_order_release);
+                g_need_postui_hud_measure.store(false, std::memory_order_release);
+                need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
             } else {
                 int idle = g_preui_eotf_idle_presents.load(std::memory_order_relaxed);
                 if (idle < 1000)
@@ -6230,7 +6331,7 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
                     g_gpu.running_preui_eotf.store(false, std::memory_order_release);
                     g_need_postui_hud_measure.store(false, std::memory_order_release);
                     need_hud_apl_clear = !g_hud_apl_cleared.load(std::memory_order_acquire);
-                } else if (!g_det.ring_owns_preui_eotf.load(std::memory_order_acquire) &&
+                } else if (!ring_owns &&
                            g_need_postui_hud_measure.exchange(false, std::memory_order_acq_rel)) {
                     need_postui_bb_measure = true;
                 }
@@ -7039,7 +7140,7 @@ void DrawSettingsOverlay(effect_runtime *runtime) {
             if (ComboWithReset("Hook Timing", timing_ui_idx, def_timing_ui_idx,
                                kTimingModes, 3,
                                "Performance order (fastest to slowest):\n"
-                               "1. Before HUD (3D World Only) - Fastest (1 pass per native frame). Boosts only the 3D world; the HUD is NOT boosted (gives 3D more panel ABL headroom while keeping full ABL awareness, and leaves 2D menus & pre-rendered videos untouched).\n"
+                               "1. Before HUD (3D World Only) - Fastest (1 pass per native frame). Boosts the 3D world while keeping the gameplay HUD unboosted (gives 3D more panel ABL headroom with full ABL awareness), and automatically boosts full-screen 2D menus and pre-rendered videos.\n"
                                "2. Automatic (Before Frame Gen) - Default. Boosts 3D + HUD + menus once per native frame before DLSS Frame Gen (2 in-place passes; much faster than After Frame Gen at 3x/4x FG, with automatic Standard fallback when FG is off).\n"
                                "3. Force Standard (After Frame Gen) - Slowest fallback. Runs after Frame Gen on every displayed frame (3-4 passes per native frame at 3x/4x FG).")) {
                 g_eotf_cfg.hook_timing = (timing_ui_idx == 1) ? 2 : ((timing_ui_idx == 2) ? 1 : 0);

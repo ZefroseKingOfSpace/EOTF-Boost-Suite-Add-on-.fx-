@@ -412,11 +412,11 @@ inline constexpr Translation kTranslations[] = {
     { "Before HUD (3D World Only - Unboosted HUD)", "HUD 之前（仅 3D 画面 — 不增强 HUD）" },
     { "Before HUD (3D World Only - Fastest)", "HUD 之前（仅 3D 画面 — 最快）" },
     { "Performance order (fastest to slowest):\n"
-      "1. Before HUD (3D World Only) - Fastest (1 pass per native frame). Boosts only the 3D world; the HUD is NOT boosted (gives 3D more panel ABL headroom while keeping full ABL awareness, and leaves 2D menus & pre-rendered videos untouched).\n"
+      "1. Before HUD (3D World Only) - Fastest (1 pass per native frame). Boosts the 3D world while keeping the gameplay HUD unboosted (gives 3D more panel ABL headroom with full ABL awareness), and automatically boosts full-screen 2D menus and pre-rendered videos.\n"
       "2. Automatic (Before Frame Gen) - Default. Boosts 3D + HUD + menus once per native frame before DLSS Frame Gen (2 in-place passes; much faster than After Frame Gen at 3x/4x FG, with automatic Standard fallback when FG is off).\n"
       "3. Force Standard (After Frame Gen) - Slowest fallback. Runs after Frame Gen on every displayed frame (3-4 passes per native frame at 3x/4x FG).",
       "性能排序（从最快到最慢）：\n"
-      "1. HUD 之前（仅 3D 画面）— 最快（每个原生帧仅 1 次通道）。仅增强 3D 场景，HUD 不会被增强（为 3D 画面留出更多面板 ABL 余量并保持完整 ABL 感知，同时不改动 2D 菜单和预渲染视频）。\n"
+      "1. HUD 之前（仅 3D 画面）— 最快（每个原生帧仅 1 次通道）。增强 3D 场景的同时保持游戏 HUD 不被增强（为 3D 画面留出更多面板 ABL 余量并保持完整 ABL 感知），同时自动增强全屏 2D 菜单和预渲染视频。\n"
       "2. 自动（帧生成前）— 默认推荐。在 DLSS 帧生成前每个原生帧增强 3D + HUD + 菜单（2 次原地计算通道；在 3×/4× 帧生成下明显快于帧生成后模式，未开帧生成时自动回退至标准模式）。\n"
       "3. 强制标准模式（帧生成后）— 最慢回退方案。在帧生成后对每个显示帧都运行一次（3×/4× 帧生成下每原生帧需 3–4 次通道）。" },
     { "Automatic runs 1x per native frame before DLSS Frame Generation (falls back to Standard if needed).\n"
