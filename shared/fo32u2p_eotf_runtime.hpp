@@ -16,11 +16,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -496,7 +498,74 @@ struct IniSectionBlock {
     std::vector<std::pair<std::string, std::string>> pairs;
 };
 
-inline bool AtomicUpdateIniSections(const std::string &path_utf8, const std::vector<IniSectionBlock> &sections) {
+namespace detail {
+struct SavedSectionCopy {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> pairs;
+};
+
+struct PresetReconcileState {
+    std::mutex mutex;
+    std::atomic<bool> active{ false };
+    std::filesystem::path target_path;
+    std::filesystem::file_time_type written_mtime{};
+    uintmax_t written_size = 0;
+    std::chrono::steady_clock::time_point written_tp{};
+    std::chrono::steady_clock::time_point last_poll_tp{};
+    std::vector<SavedSectionCopy> sections;
+};
+
+inline PresetReconcileState &GetPresetReconcileState() {
+    static PresetReconcileState s;
+    return s;
+}
+
+inline void RecordPresetWrite(const std::filesystem::path &target, const std::vector<IniSectionBlock> &sections) {
+    std::error_code ec_t, ec_s;
+    const auto mtime = std::filesystem::last_write_time(target, ec_t);
+    const auto fsize = std::filesystem::file_size(target, ec_s);
+    if (ec_t || ec_s)
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    PresetReconcileState &st = GetPresetReconcileState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.target_path != target) {
+        st.target_path = target;
+        st.sections.clear();
+    }
+    for (const auto &blk : sections) {
+        if (!blk.name) continue;
+        bool updated = false;
+        for (auto &existing : st.sections) {
+            if (_stricmp(existing.name.c_str(), blk.name) == 0) {
+                existing.pairs = blk.pairs;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+            st.sections.push_back(SavedSectionCopy{ blk.name, blk.pairs });
+    }
+    st.written_mtime = mtime;
+    st.written_size  = fsize;
+    st.written_tp    = now;
+    st.last_poll_tp  = now;
+    st.active.store(!st.sections.empty(), std::memory_order_release);
+}
+
+inline void CancelPresetReconcile() noexcept {
+    PresetReconcileState &st = GetPresetReconcileState();
+    if (!st.active.load(std::memory_order_acquire))
+        return;
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.sections.clear();
+    st.target_path.clear();
+    st.active.store(false, std::memory_order_release);
+}
+} // namespace detail
+
+inline bool AtomicUpdateIniSectionsImpl(const std::string &path_utf8, const std::vector<IniSectionBlock> &sections, bool record_reconcile) {
     if (path_utf8.empty() || sections.empty()) return false;
     const std::filesystem::path target = Utf8ToPath(path_utf8);
     std::vector<std::string> lines;
@@ -607,7 +676,13 @@ inline bool AtomicUpdateIniSections(const std::string &path_utf8, const std::vec
         DeleteFileW(tmp_path.c_str());
         return false;
     }
+    if (record_reconcile)
+        detail::RecordPresetWrite(target, sections);
     return true;
+}
+
+inline bool AtomicUpdateIniSections(const std::string &path_utf8, const std::vector<IniSectionBlock> &sections) {
+    return AtomicUpdateIniSectionsImpl(path_utf8, sections, true);
 }
 
 inline bool AtomicUpdateIniSection(const std::string &path_utf8, const char *section_name,
@@ -617,6 +692,114 @@ inline bool AtomicUpdateIniSection(const std::string &path_utf8, const char *sec
     blocks.push_back(IniSectionBlock{ section_name, pairs });
     return AtomicUpdateIniSections(path_utf8, blocks);
 }
+
+// ReShade 6.8.0 Preset Cache Flush / Reconcile Guard (M6):
+// Verified directly from ReShade 6.8.0 source:
+//   - runtime::save_current_preset() (runtime_api.cpp:1325) ONLY writes to cached ini_file in RAM
+//     and marks _modified = true without flushing to disk; calling it here would trigger a delayed
+//     flush_cache() overwrite 1 second later!
+//   - ini_file::flush_cache() (ini_file.cpp:223-235, runtime.cpp:949) flushes cached presets at the
+//     end of runtime::on_present() after a 1s debounce and overwrites disk whenever disk mtime is
+//     within 2s of _modified_at (ini_file.cpp:129-132).
+//   - No public ReShade API exposes ini_file::flush_cache(path). Therefore:
+//     1. FlushReShadePresetBeforeWrite() intentionally avoids calling save_current_preset() (and is
+//        lock-free / deadlock-safe even when invoked under g_cfg_mutex).
+//     2. AtomicUpdateIniSections() records written sections + mtime/size; HasPresetPathChanged()
+//        (polled in OnReShadePresent on every frame at 1 relaxed atomic load when idle) detects if
+//        ReShade's delayed flush_cache() overwrote our add-on sections within 3.5s and atomically
+//        merges our sections back onto ReShade's freshly-flushed file (preserving 100% of .fx edits
+//        and updating disk mtime so ReShade's next load_cache() reloads our updated sections).
+inline void FlushReShadePresetBeforeWrite(reshade::api::effect_runtime *runtime) noexcept {
+    (void)runtime;
+}
+
+namespace detail {
+inline void PollPresetReconcile(const char *active_preset_utf8) {
+    PresetReconcileState &st = GetPresetReconcileState();
+    if (!st.active.load(std::memory_order_acquire) || !active_preset_utf8 || !active_preset_utf8[0])
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    std::filesystem::path target;
+    std::filesystem::file_time_type prev_mtime{};
+    uintmax_t prev_size = 0;
+    std::vector<SavedSectionCopy> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!st.active.load(std::memory_order_relaxed))
+            return;
+        if ((now - st.written_tp) > std::chrono::milliseconds(3500)) {
+            st.sections.clear();
+            st.target_path.clear();
+            st.active.store(false, std::memory_order_release);
+            return;
+        }
+        if ((now - st.last_poll_tp) < std::chrono::milliseconds(150))
+            return;
+        st.last_poll_tp = now;
+
+        const std::filesystem::path active_path = Utf8ToPath(active_preset_utf8);
+        if (st.target_path != active_path) {
+            st.sections.clear();
+            st.target_path.clear();
+            st.active.store(false, std::memory_order_release);
+            return;
+        }
+        target     = st.target_path;
+        prev_mtime = st.written_mtime;
+        prev_size  = st.written_size;
+        snapshot   = st.sections;
+    }
+
+    std::error_code ec_t, ec_s;
+    const auto cur_mtime = std::filesystem::last_write_time(target, ec_t);
+    const auto cur_size  = std::filesystem::file_size(target, ec_s);
+    if (ec_t || ec_s)
+        return;
+    if (cur_mtime == prev_mtime && cur_size == prev_size)
+        return;
+
+    bool clobbered = false;
+    for (const auto &sec : snapshot) {
+        const auto disk_map = ReadIniSectionFromFile(active_preset_utf8, sec.name.c_str());
+        for (const auto &kv : sec.pairs) {
+            auto it = disk_map.find(kv.first);
+            if (it == disk_map.end() || it->second != kv.second) {
+                clobbered = true;
+                break;
+            }
+        }
+        if (clobbered)
+            break;
+    }
+
+    if (clobbered) {
+        std::vector<IniSectionBlock> blocks;
+        blocks.reserve(snapshot.size());
+        for (const auto &sec : snapshot)
+            blocks.push_back(IniSectionBlock{ sec.name.c_str(), sec.pairs });
+        if (AtomicUpdateIniSectionsImpl(active_preset_utf8, blocks, false)) {
+            std::error_code ec2_t, ec2_s;
+            const auto new_mtime = std::filesystem::last_write_time(target, ec2_t);
+            const auto new_size  = std::filesystem::file_size(target, ec2_s);
+            if (!ec2_t && !ec2_s) {
+                std::lock_guard<std::mutex> lock(st.mutex);
+                if (st.target_path == target && st.written_mtime == prev_mtime) {
+                    st.written_mtime = new_mtime;
+                    st.written_size  = new_size;
+                    st.written_tp    = std::chrono::steady_clock::now();
+                }
+            }
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (st.target_path == target && st.written_mtime == prev_mtime) {
+            st.written_mtime = cur_mtime;
+            st.written_size  = cur_size;
+        }
+    }
+}
+} // namespace detail
 
 inline std::string GetPresetPathString(reshade::api::effect_runtime *runtime) {
     if (!runtime) return {};
@@ -628,6 +811,8 @@ inline std::string GetPresetPathString(reshade::api::effect_runtime *runtime) {
 }
 
 // Allocation-free preset path change check for per-frame OnReShadePresent hot path.
+// Also reconciles our add-on sections if ReShade's 1-second ini_file::flush_cache() debounce
+// flushed stale cached sections over a recent atomic add-on save (1 relaxed atomic load when idle).
 inline bool HasPresetPathChanged(reshade::api::effect_runtime *runtime, const std::string &loaded_preset_path) {
     if (!runtime) return false;
     char buf[1024] = {};
@@ -635,7 +820,14 @@ inline bool HasPresetPathChanged(reshade::api::effect_runtime *runtime, const st
     runtime->get_current_preset_path(buf, &sz);
     if (buf[0] == '\0') return false;
     const size_t len = std::strlen(buf);
-    return (len != loaded_preset_path.size()) || (std::memcmp(buf, loaded_preset_path.data(), len) != 0);
+    const bool changed = (len != loaded_preset_path.size()) || (std::memcmp(buf, loaded_preset_path.data(), len) != 0);
+    if (changed) {
+        detail::CancelPresetReconcile();
+        return true;
+    }
+    if (detail::GetPresetReconcileState().active.load(std::memory_order_acquire))
+        detail::PollPresetReconcile(buf);
+    return false;
 }
 
 // ============================================================================
@@ -647,7 +839,7 @@ struct ScreenshotKeyConfig {
     bool     ctrl    = false;
     bool     shift   = false;
     bool     alt     = false;
-    bool     force_modifiers = false;
+    bool     force_modifiers = true;
 };
 
 inline ScreenshotKeyConfig ParseKeyDataBuffer(const char *buf, size_t len) {
@@ -673,25 +865,63 @@ inline ScreenshotKeyConfig ParseKeyDataBuffer(const char *buf, size_t len) {
 }
 
 inline ScreenshotKeyConfig ReadScreenshotKeyConfig(reshade::api::effect_runtime *runtime) {
+    // Match ReShade 6.8.0 runtime::load_config() precedence (runtime-local first, then global)
+    // and defaults (KeyScreenshot = VK_SNAPSHOT 0x2C, ForceShortcutModifiers = true).
     ScreenshotKeyConfig cfg{};
-    char buf[128] = {};
-    size_t sz = sizeof(buf);
-    if (reshade::get_config_value(nullptr, "INPUT", "KeyScreenshot", buf, &sz)) {
-        cfg = ParseKeyDataBuffer(buf, sz);
-    } else {
-        sz = sizeof(buf);
-        if (reshade::get_config_value(nullptr, "SCREENSHOT", "KeyScreenshot", buf, &sz)) {
+    cfg.keycode         = 0x2Cu; // VK_SNAPSHOT (PrintScreen)
+    cfg.force_modifiers = true;
+
+    auto try_read_key = [&](reshade::api::effect_runtime *rt, const char *section) -> bool {
+        char buf[128] = {};
+        size_t sz = sizeof(buf);
+        if (reshade::get_config_value(rt, section, "KeyScreenshot", buf, &sz)) {
+            const bool prev_force = cfg.force_modifiers;
             cfg = ParseKeyDataBuffer(buf, sz);
-        } else if (runtime) {
-            sz = sizeof(buf);
-            if (reshade::get_config_value(runtime, "INPUT", "KeyScreenshot", buf, &sz))
-                cfg = ParseKeyDataBuffer(buf, sz);
+            cfg.force_modifiers = prev_force;
+            return true;
         }
-    }
-    bool force_mod = false;
-    if (reshade::get_config_value(nullptr, "INPUT", "ForceShortcutModifiers", force_mod))
+        return false;
+    };
+
+    bool found_key = false;
+    if (runtime) found_key = try_read_key(runtime, "INPUT");
+    if (!found_key) found_key = try_read_key(nullptr, "INPUT");
+    if (!found_key && runtime) found_key = try_read_key(runtime, "SCREENSHOT");
+    if (!found_key) try_read_key(nullptr, "SCREENSHOT");
+
+    bool force_mod = true;
+    if (runtime && reshade::get_config_value(runtime, "INPUT", "ForceShortcutModifiers", force_mod))
+        cfg.force_modifiers = force_mod;
+    else if (reshade::get_config_value(nullptr, "INPUT", "ForceShortcutModifiers", force_mod))
         cfg.force_modifiers = force_mod;
     return cfg;
+}
+
+inline bool ReadReShadeScreenshotBool(reshade::api::effect_runtime *runtime, const char *key, bool default_val = false) {
+    bool val = default_val;
+    if (runtime && reshade::get_config_value(runtime, "SCREENSHOT", key, val))
+        return val;
+    if (reshade::get_config_value(nullptr, "SCREENSHOT", key, val))
+        return val;
+    return default_val;
+}
+
+inline bool ReadReShadeFileNamingCountOnly(reshade::api::effect_runtime *runtime) {
+    char buf[256] = {};
+    size_t sz = sizeof(buf);
+    bool found = false;
+    if (runtime)
+        found = reshade::get_config_value(runtime, "SCREENSHOT", "FileNaming", buf, &sz);
+    if (!found) {
+        sz = sizeof(buf);
+        found = reshade::get_config_value(nullptr, "SCREENSHOT", "FileNaming", buf, &sz);
+    }
+    if (!found || buf[0] == '\0')
+        return false;
+    const std::string naming(buf);
+    return (naming.find("%Count%") != std::string::npos) &&
+           (naming.find("%Time%") == std::string::npos) &&
+           (naming.find("%Second%") == std::string::npos);
 }
 
 inline bool IsScreenshotHotkeyPressed(reshade::api::effect_runtime *runtime) {
@@ -708,6 +938,369 @@ inline bool IsScreenshotHotkeyPressed(reshade::api::effect_runtime *runtime) {
         return (ctrl_down == sk.ctrl) && (shift_down == sk.shift) && (alt_down == sk.alt);
     return (!sk.ctrl || ctrl_down) && (!sk.shift || shift_down) && (!sk.alt || alt_down);
 }
+
+inline bool HasActiveFxTechniques(reshade::api::effect_runtime *runtime) {
+    if (!runtime || !runtime->get_effects_state())
+        return false;
+    bool any_enabled = false;
+    runtime->enumerate_techniques(nullptr,
+        [](reshade::api::effect_runtime *rt, reshade::api::effect_technique tech, void *ud) {
+            auto *flag = static_cast<bool *>(ud);
+            if (!(*flag) && rt && rt->get_technique_state(tech))
+                *flag = true;
+        }, &any_enabled);
+    return any_enabled;
+}
+
+#ifdef IMGUI_VERSION
+// ============================================================================
+// 3b. Deferred Clean-Frame Screenshot Controller (Official ReShade 6.8 + ImGui 19250)
+// ============================================================================
+// Solves Pre-FG / Before-HUD / 2x-4x MFG screenshot boost leaks at the root:
+//   - On Present P_a (keypress): registers a zero-vertex addon_event::reshade_overlay
+//     callback that triggers ImGui::BeginDragDropSource(SourceExtern | SourceNoPreviewTooltip)
+//     + EndDragDropSource(), setting ImGui::IsAnyItemActive() == true on P_a so ReShade sets
+//     _ignore_shortcuts = true and skips arming _should_save_screenshot for boosted Present P_b.
+//   - Works for every ReShade screenshot hotkey (Numpad, PrintScreen, F11/F12, modifiers, mouse)
+//     with zero ImGui windows, zero draw vertices, and 0.000 ms steady-state cost (unregisters
+//     automatically once ImGui::NewFrame() clears ActiveId two frames later).
+//   - If a user is already typing in an InputText or dragging a widget (IsAnyItemActive() or
+//     GetDragDropPayload() already set on entry), cancels the capture cleanly.
+//   - If reshade_overlay does not run on P_a (VR/headless/offline non-GUI host), automatically
+//     falls back to ImmediateFallbackPb so ReShade saves on P_b natively with zero duplicate shots.
+
+enum class DeferredShotStage : int {
+    Idle                 = 0,
+    ArmingSuppressPa     = 1,
+    WaitingForCleanFrame = 2,
+    ImmediateFallbackPb  = 3,
+    StandardVerifyPa     = 4
+};
+
+struct DeferredScreenshotController {
+    using OverlayCallback = void(*)(reshade::api::effect_runtime *);
+
+    static constexpr int kMaxWaitPresents  = 32;
+    static constexpr int kMaxDrainPresents = 6;
+    static constexpr int kMaxFallbackAge   = 6;
+
+    std::atomic<int>  stage{ static_cast<int>(DeferredShotStage::Idle) };
+    std::atomic<bool> clean_slot_dispatched{ false };
+    std::atomic<bool> overlay_registered{ false };
+    std::atomic<bool> overlay_ran_this_present{ false };
+    std::atomic<bool> need_active_id_drain{ false };
+    std::atomic<int>  drain_presents{ 0 };
+    std::atomic<int>  wait_presents{ 0 };
+    std::atomic<bool> active_this_present_pb{ false };
+    std::atomic<bool> overlay_open{ false };
+
+    std::atomic<bool> pending_before_fx_shot{ false };
+    std::atomic<bool> pending_after_fx_shot{ false };
+    std::atomic<bool> pending_after_fx_save_before{ false };
+    std::atomic<bool> pending_overlay_shot{ false };
+    std::atomic<bool> pending_restore_out_boost{ false };
+
+    // Lock-free 500ms-TTL cache of KeyScreenshot + ForceShortcutModifiers + FileNaming %Count%-only flag
+    // (eliminates up to 5 ReShade INI lookups per Present at 240 Hz).
+    std::atomic<uint64_t> hotkey_cache_packed{ 0 };
+    std::atomic<int64_t>  hotkey_cache_ms{ 0 };
+
+    std::mutex  seq_mutex;
+    std::time_t last_shot_sec         = 0;
+    uint32_t    active_shot_seq       = 1;
+    uint32_t    session_shot_seq      = 0;
+    bool        active_shot_force_seq = false;
+
+    DeferredShotStage Stage() const noexcept {
+        return static_cast<DeferredShotStage>(stage.load(std::memory_order_acquire));
+    }
+
+    bool IsCaptureActive() const noexcept {
+        return Stage() != DeferredShotStage::Idle;
+    }
+
+    bool IsWaitingForClean() const noexcept {
+        return Stage() == DeferredShotStage::WaitingForCleanFrame;
+    }
+
+    bool IsImmediateFallback() const noexcept {
+        return Stage() == DeferredShotStage::ImmediateFallbackPb;
+    }
+
+    bool CanArmNewCapture() const noexcept {
+        if (Stage() != DeferredShotStage::Idle)
+            return false;
+        // On P_b right after P_a's suppression, ActiveId is still #SourceExtern until P_c's NewFrame().
+        if (need_active_id_drain.load(std::memory_order_acquire) &&
+            drain_presents.load(std::memory_order_acquire) == 0)
+            return false;
+        return true;
+    }
+
+    void InvalidateHotkeyCache() noexcept {
+        hotkey_cache_ms.store(0, std::memory_order_release);
+    }
+
+    void RefreshConfigCacheIfNeeded(reshade::api::effect_runtime *runtime) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() | 1ll;
+        const int64_t prev_ms = hotkey_cache_ms.load(std::memory_order_acquire);
+        if (prev_ms != 0 && (now_ms - prev_ms) >= 0 && (now_ms - prev_ms) < 500)
+            return;
+
+        const ScreenshotKeyConfig sk = ReadScreenshotKeyConfig(runtime);
+        const bool count_only = ReadReShadeFileNamingCountOnly(runtime);
+        uint64_t packed = static_cast<uint64_t>(sk.keycode);
+        if (sk.ctrl)            packed |= (1ull << 32u);
+        if (sk.shift)           packed |= (1ull << 33u);
+        if (sk.alt)             packed |= (1ull << 34u);
+        if (sk.force_modifiers) packed |= (1ull << 35u);
+        if (count_only)         packed |= (1ull << 36u);
+
+        hotkey_cache_packed.store(packed, std::memory_order_release);
+        hotkey_cache_ms.store(now_ms, std::memory_order_release);
+    }
+
+    bool IsHotkeyPressedCached(reshade::api::effect_runtime *runtime) {
+        if (!runtime) return false;
+        RefreshConfigCacheIfNeeded(runtime);
+        const uint64_t packed = hotkey_cache_packed.load(std::memory_order_acquire);
+        const uint32_t keycode = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+        if (keycode == 0u) return false;
+        if (!runtime->is_key_pressed(keycode)) return false;
+
+        const bool ctrl  = ((packed >> 32u) & 1ull) != 0ull;
+        const bool shift = ((packed >> 33u) & 1ull) != 0ull;
+        const bool alt   = ((packed >> 34u) & 1ull) != 0ull;
+        const bool force = ((packed >> 35u) & 1ull) != 0ull;
+
+        const bool ctrl_down  = runtime->is_key_down(VK_CONTROL);
+        const bool shift_down = runtime->is_key_down(VK_SHIFT);
+        const bool alt_down   = runtime->is_key_down(VK_MENU);
+
+        if (force)
+            return (ctrl_down == ctrl) && (shift_down == shift) && (alt_down == alt);
+        return (!ctrl || ctrl_down) && (!shift || shift_down) && (!alt || alt_down);
+    }
+
+    // Gate strictly on post-verification stages (never during ArmingSuppressPa or StandardVerifyPa
+    // before OnOverlayTick confirms the user is not typing in an active ImGui InputText).
+    bool TryClaimCleanSlotCapture() noexcept {
+        const DeferredShotStage st = Stage();
+        if (st != DeferredShotStage::WaitingForCleanFrame &&
+            st != DeferredShotStage::ImmediateFallbackPb)
+            return false;
+        return !clean_slot_dispatched.exchange(true, std::memory_order_acq_rel);
+    }
+
+    void ReleaseCleanSlotClaim() noexcept {
+        clean_slot_dispatched.store(false, std::memory_order_release);
+    }
+
+    void EnsureOverlayRegistered(OverlayCallback cb) {
+        if (!cb) return;
+        if (!overlay_registered.exchange(true, std::memory_order_acq_rel))
+            reshade::register_event<reshade::addon_event::reshade_overlay>(cb);
+    }
+
+    void EnsureOverlayUnregistered(OverlayCallback cb) {
+        if (!cb) return;
+        if (overlay_registered.exchange(false, std::memory_order_acq_rel))
+            reshade::unregister_event<reshade::addon_event::reshade_overlay>(cb);
+    }
+
+    // Call from OnPresent (BEFORE runtime::on_present) when KeyScreenshot is pressed in Pre-FG / Before-HUD mode.
+    void ArmDeferred(OverlayCallback cb) {
+        clean_slot_dispatched.store(false, std::memory_order_release);
+        overlay_ran_this_present.store(false, std::memory_order_release);
+        wait_presents.store(0, std::memory_order_release);
+        active_this_present_pb.store(false, std::memory_order_release);
+        pending_before_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_save_before.store(false, std::memory_order_release);
+        pending_overlay_shot.store(false, std::memory_order_release);
+        pending_restore_out_boost.store(false, std::memory_order_release);
+        stage.store(static_cast<int>(DeferredShotStage::ArmingSuppressPa), std::memory_order_release);
+        EnsureOverlayRegistered(cb);
+    }
+
+    // Call from OnPresent when KeyScreenshot is pressed in Standard mode: verifies !IsAnyItemActive()
+    // during draw_gui() on P_a (without suppressing ReShade) before skipping Standard boost on P_b.
+    void ArmImmediateStandardChecked(OverlayCallback cb) {
+        clean_slot_dispatched.store(false, std::memory_order_release);
+        overlay_ran_this_present.store(false, std::memory_order_release);
+        wait_presents.store(0, std::memory_order_release);
+        active_this_present_pb.store(false, std::memory_order_release);
+        pending_before_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_save_before.store(false, std::memory_order_release);
+        pending_overlay_shot.store(false, std::memory_order_release);
+        pending_restore_out_boost.store(false, std::memory_order_release);
+        stage.store(static_cast<int>(DeferredShotStage::StandardVerifyPa), std::memory_order_release);
+        EnsureOverlayRegistered(cb);
+    }
+
+    // Unchecked immediate standard fallback (retained for headless / non-GUI callers).
+    void ArmImmediateStandard() {
+        clean_slot_dispatched.store(false, std::memory_order_release);
+        overlay_ran_this_present.store(false, std::memory_order_release);
+        wait_presents.store(0, std::memory_order_release);
+        active_this_present_pb.store(false, std::memory_order_release);
+        pending_before_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_save_before.store(false, std::memory_order_release);
+        pending_overlay_shot.store(false, std::memory_order_release);
+        pending_restore_out_boost.store(false, std::memory_order_release);
+        stage.store(static_cast<int>(DeferredShotStage::ImmediateFallbackPb), std::memory_order_release);
+    }
+
+    // Call inside the dynamically registered addon_event::reshade_overlay callback during draw_gui().
+    void OnOverlayTick() {
+        const DeferredShotStage st = Stage();
+        if (st == DeferredShotStage::ArmingSuppressPa) {
+            overlay_ran_this_present.store(true, std::memory_order_release);
+            // Respect active ImGui InputText / slider / drag-drop: never hijack or fire screenshots while typing.
+            if (ImGui::IsAnyItemActive() || ImGui::GetDragDropPayload() != nullptr) {
+                stage.store(static_cast<int>(DeferredShotStage::Idle), std::memory_order_release);
+                clean_slot_dispatched.store(false, std::memory_order_release);
+                need_active_id_drain.store(false, std::memory_order_release);
+                return;
+            }
+            if (ImGui::BeginDragDropSource(
+                    ImGuiDragDropFlags_SourceExtern | ImGuiDragDropFlags_SourceNoPreviewTooltip)) {
+                ImGui::EndDragDropSource();
+            }
+            if (ImGui::IsAnyItemActive()) {
+                need_active_id_drain.store(true, std::memory_order_release);
+                drain_presents.store(0, std::memory_order_release);
+                wait_presents.store(0, std::memory_order_release);
+                stage.store(static_cast<int>(DeferredShotStage::WaitingForCleanFrame), std::memory_order_release);
+            } else {
+                stage.store(static_cast<int>(DeferredShotStage::ImmediateFallbackPb), std::memory_order_release);
+            }
+            return;
+        }
+
+        if (st == DeferredShotStage::StandardVerifyPa) {
+            overlay_ran_this_present.store(true, std::memory_order_release);
+            if (ImGui::IsAnyItemActive() || ImGui::GetDragDropPayload() != nullptr) {
+                stage.store(static_cast<int>(DeferredShotStage::Idle), std::memory_order_release);
+                clean_slot_dispatched.store(false, std::memory_order_release);
+            } else {
+                // Do NOT suppress ReShade in Standard mode; proceed to skip Standard boost on Present P_b.
+                wait_presents.store(0, std::memory_order_release);
+                stage.store(static_cast<int>(DeferredShotStage::ImmediateFallbackPb), std::memory_order_release);
+            }
+            if (need_active_id_drain.load(std::memory_order_acquire)) {
+                const int dp = drain_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (!ImGui::IsAnyItemActive() || dp >= kMaxDrainPresents)
+                    need_active_id_drain.store(false, std::memory_order_release);
+            }
+            return;
+        }
+
+        if (need_active_id_drain.load(std::memory_order_acquire)) {
+            const int dp = drain_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (!ImGui::IsAnyItemActive() || dp >= kMaxDrainPresents)
+                need_active_id_drain.store(false, std::memory_order_release);
+        }
+    }
+
+    void CompleteCapture() noexcept {
+        stage.store(static_cast<int>(DeferredShotStage::Idle), std::memory_order_release);
+        clean_slot_dispatched.store(false, std::memory_order_release);
+        wait_presents.store(0, std::memory_order_release);
+        active_this_present_pb.store(false, std::memory_order_release);
+    }
+
+    // Call from OnReShadePresent (AFTER runtime::on_present() has finished effects, draw_gui(), and shortcut checks).
+    void OnReShadePresentEnd(OverlayCallback cb) {
+        const DeferredShotStage st = Stage();
+        if (st == DeferredShotStage::ArmingSuppressPa || st == DeferredShotStage::StandardVerifyPa) {
+            if (!overlay_ran_this_present.load(std::memory_order_acquire)) {
+                // Headless / VR / non-GUI host: reshade_overlay did not run on P_a, so ReShade armed its own
+                // P_b capture. Fall back to ImmediateFallbackPb and never call runtime->save_screenshot ourselves.
+                wait_presents.store(0, std::memory_order_release);
+                stage.store(static_cast<int>(DeferredShotStage::ImmediateFallbackPb), std::memory_order_release);
+            }
+        } else if (st == DeferredShotStage::ImmediateFallbackPb) {
+            if (active_this_present_pb.exchange(false, std::memory_order_acq_rel)) {
+                CompleteCapture();
+            } else {
+                const int age = wait_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (age > kMaxFallbackAge)
+                    CompleteCapture();
+            }
+        }
+
+        const DeferredShotStage cur_st = Stage();
+        if (!need_active_id_drain.load(std::memory_order_acquire) &&
+            cur_st != DeferredShotStage::ArmingSuppressPa &&
+            cur_st != DeferredShotStage::StandardVerifyPa) {
+            EnsureOverlayUnregistered(cb);
+        }
+    }
+
+    void CancelAndUnregister(OverlayCallback cb) {
+        CompleteCapture();
+        overlay_ran_this_present.store(false, std::memory_order_release);
+        need_active_id_drain.store(false, std::memory_order_release);
+        drain_presents.store(0, std::memory_order_release);
+        pending_before_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_shot.store(false, std::memory_order_release);
+        pending_after_fx_save_before.store(false, std::memory_order_release);
+        pending_overlay_shot.store(false, std::memory_order_release);
+        pending_restore_out_boost.store(false, std::memory_order_release);
+        EnsureOverlayUnregistered(cb);
+    }
+
+    // Call once per P_clean save so Before / After / Overlay share the same sequence index.
+    // If [SCREENSHOT] FileNaming uses %Count% without %Time%/%Second% (e.g. %AppName%_%Count%),
+    // increments a session-monotonic sequence so deferred captures never overwrite _0.png;
+    // otherwise preserves exact stock ReShade filenames on 1st shot per second and suffixes same-second repeats.
+    void BeginShotSequence(reshade::api::effect_runtime *runtime = nullptr) {
+        bool count_only = false;
+        if (runtime) {
+            RefreshConfigCacheIfNeeded(runtime);
+            count_only = ((hotkey_cache_packed.load(std::memory_order_acquire) >> 36u) & 1ull) != 0ull;
+        }
+        std::lock_guard<std::mutex> lock(seq_mutex);
+        const std::time_t now = std::time(nullptr);
+        if (count_only) {
+            ++session_shot_seq;
+            active_shot_seq       = session_shot_seq;
+            active_shot_force_seq = true;
+        } else {
+            active_shot_force_seq = false;
+            if (now == last_shot_sec && last_shot_sec != 0)
+                ++active_shot_seq;
+            else {
+                last_shot_sec   = now;
+                active_shot_seq = 1u;
+            }
+        }
+    }
+
+    const char *FormatDeferredPostfix(const char *base_postfix, char *buf, size_t buf_sz) {
+        uint32_t seq = 1u;
+        bool force_seq = false;
+        {
+            std::lock_guard<std::mutex> lock(seq_mutex);
+            seq = active_shot_seq;
+            force_seq = active_shot_force_seq;
+        }
+        if (!force_seq && seq <= 1u)
+            return base_postfix;
+        if (!buf || buf_sz == 0)
+            return base_postfix;
+        if (base_postfix && base_postfix[0])
+            std::snprintf(buf, buf_sz, "%s %u", base_postfix, seq);
+        else
+            std::snprintf(buf, buf_sz, "%u", seq);
+        return buf;
+    }
+};
+#endif // IMGUI_VERSION
 
 // ============================================================================
 // 4. HDR Format, Swapchain Input Mode & D3D12 Typed-UAV Capability Helpers

@@ -1477,12 +1477,12 @@ float ApplyBT2390EETFToNits(float inputNits, float sourcePeakNits, float targetP
 float GetDigit(int digit, float2 uv)
 {
     float result = 0.0;
-    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+    if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0)
     {
         int patterns[10] = { 31599, 9362, 29671, 29391, 23497, 31183, 31215, 29257, 31727, 31695 };
         int num = patterns[clamp(digit, 0, 9)];
-        int x = int(uv.x * 3.0);
-        int y = int((1.0 - uv.y) * 5.0);
+        int x = clamp(int(uv.x * 3.0), 0, 2);
+        int y = clamp(int((1.0 - uv.y) * 5.0), 0, 4);
         result = float((uint(num) >> uint(x + y * 3)) & 1u);
     }
     return result;

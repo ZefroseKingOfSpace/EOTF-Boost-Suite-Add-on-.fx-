@@ -2059,16 +2059,22 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
         float4 rm  = float4(1.0, 1e-6, 1e-6, 1.0);
         float4 m3  = float4(PQ_BLACK, 0.0, 0.0, 10000.0);
         float4 m4  = float4(0.0, 0.0, 10000.0, 10000.0);
-        if (boostActive)
+        if (shaderActive)
         {
-            apl = SrvAPL.Load(int3(0, 0, 0));
-            if (apl.a > 1e-6)
+            // Always load m3 (Near-Black Lift rangePQ) and m4 (Split-Screen PQ divider) even when
+            // apl.a <= 1e-6 (APL <= 3% or Master == 0) or boost is off; Solve_StorePrecomputedParams
+            // populates both unconditionally across all branches.
+            m3 = SrvBoostParams.Load(int3(3, 0, 0));
+            m4 = SrvBoostParams.Load(int3(4, 0, 0));
+            if (boostActive)
             {
-                bp = SrvBoostParams.Load(int3(0, 0, 0));
-                m1 = SrvBoostParams.Load(int3(1, 0, 0));
-                rm = SrvBoostParams.Load(int3(2, 0, 0));
-                m3 = SrvBoostParams.Load(int3(3, 0, 0));
-                m4 = SrvBoostParams.Load(int3(4, 0, 0));
+                apl = SrvAPL.Load(int3(0, 0, 0));
+                if (apl.a > 1e-6)
+                {
+                    bp = SrvBoostParams.Load(int3(0, 0, 0));
+                    m1 = SrvBoostParams.Load(int3(1, 0, 0));
+                    rm = SrvBoostParams.Load(int3(2, 0, 0));
+                }
             }
         }
 

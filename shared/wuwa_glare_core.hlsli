@@ -811,41 +811,71 @@ float4 WuWa_CompositeGlareAndShoulder(
 
             // Non-destructive constant-hue Peak Safety Shoulder in display primaries
             float shoulderFrac = clamp(peakShoulderStart, 0.50, 1.0);
-            if (shoulderFrac < 0.999)
+            if (cs == 3)
             {
-                float safePeak = max(peakNits, 100.0);
-                float shoulderStart = safePeak * shoulderFrac;
-                float origPeak = sPeak;
-                float finalPeak = WuWa_PeakChannel(scenePos + effectiveAdd2020);
-                if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
+                // SDR (BT.709): anchor shoulder to PaperWhiteNits in BT.709 post-conversion so bright SDR
+                // glare rolls off smoothly before hard-saturating at 1.0 instead of clipping at PeakNits (1000).
+                float3 add709 = WuWa_BT2020ToBT709(effectiveAdd2020);
+                if (shoulderFrac < 0.999)
                 {
-                    float anchor = clamp(origPeak, shoulderStart, safePeak);
-                    float span = max(safePeak - anchor, 0.0);
-                    float over = max(finalPeak - anchor, 0.0);
-                    float targetPeak = (span > 1e-3)
-                        ? (anchor + span * (over / (span + over)))
-                        : anchor;
+                    float safePeak = max(paperWhiteNits, 80.0);
+                    float shoulderStart = safePeak * shoulderFrac;
+                    float3 scene709Pos = max(nits, float3(0.0, 0.0, 0.0));
+                    float origPeak = WuWa_PeakChannel(scene709Pos);
+                    float finalPeak = WuWa_PeakChannel(max(scene709Pos + add709, float3(0.0, 0.0, 0.0)));
+                    if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
+                    {
+                        float anchor = clamp(origPeak, shoulderStart, safePeak);
+                        float span = max(safePeak - anchor, 0.0);
+                        float over = max(finalPeak - anchor, 0.0);
+                        float targetPeak = (span > 1e-3)
+                            ? (anchor + span * (over / (span + over)))
+                            : anchor;
 
-                    float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scenePos, float3(0.0, 0.0, 0.0));
-                    float rScale = WuWa_AvailRatio1(avail.r, effectiveAdd2020.r);
-                    float gScale = WuWa_AvailRatio1(avail.g, effectiveAdd2020.g);
-                    float bScale = WuWa_AvailRatio1(avail.b, effectiveAdd2020.b);
-                    float bloomScale = saturate(min(rScale, min(gScale, bScale)));
-                    effectiveAdd2020 *= bloomScale;
+                        float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scene709Pos, float3(0.0, 0.0, 0.0));
+                        float rScale = WuWa_AvailRatio1(avail.r, add709.r);
+                        float gScale = WuWa_AvailRatio1(avail.g, add709.g);
+                        float bScale = WuWa_AvailRatio1(avail.b, add709.b);
+                        float bloomScale = saturate(min(rScale, min(gScale, bScale)));
+                        add709 *= bloomScale;
+                    }
                 }
-            }
-
-            if (signedBT709)
-            {
-                nits += WuWa_BT2020ToBT709(effectiveAdd2020);
-            }
-            else if (cs == 3)
-            {
-                nits = max(nits + WuWa_BT2020ToBT709(effectiveAdd2020), float3(0.0, 0.0, 0.0));
+                nits = max(nits + add709, float3(0.0, 0.0, 0.0));
             }
             else
             {
-                nits += effectiveAdd2020;
+                if (shoulderFrac < 0.999)
+                {
+                    float safePeak = max(peakNits, 100.0);
+                    float shoulderStart = safePeak * shoulderFrac;
+                    float origPeak = sPeak;
+                    float finalPeak = WuWa_PeakChannel(scenePos + effectiveAdd2020);
+                    if (finalPeak > shoulderStart && finalPeak > origPeak + 1e-4)
+                    {
+                        float anchor = clamp(origPeak, shoulderStart, safePeak);
+                        float span = max(safePeak - anchor, 0.0);
+                        float over = max(finalPeak - anchor, 0.0);
+                        float targetPeak = (span > 1e-3)
+                            ? (anchor + span * (over / (span + over)))
+                            : anchor;
+
+                        float3 avail = max(float3(targetPeak, targetPeak, targetPeak) - scenePos, float3(0.0, 0.0, 0.0));
+                        float rScale = WuWa_AvailRatio1(avail.r, effectiveAdd2020.r);
+                        float gScale = WuWa_AvailRatio1(avail.g, effectiveAdd2020.g);
+                        float bScale = WuWa_AvailRatio1(avail.b, effectiveAdd2020.b);
+                        float bloomScale = saturate(min(rScale, min(gScale, bScale)));
+                        effectiveAdd2020 *= bloomScale;
+                    }
+                }
+
+                if (signedBT709)
+                {
+                    nits += WuWa_BT2020ToBT709(effectiveAdd2020);
+                }
+                else
+                {
+                    nits += effectiveAdd2020;
+                }
             }
 
             finalRgba = float4(WuWa_EncodeFromNits(nits, cs, paperWhiteNits, uiNits, preUIGamma), safeRaw.a);

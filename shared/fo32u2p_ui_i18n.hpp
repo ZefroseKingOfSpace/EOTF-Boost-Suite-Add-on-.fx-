@@ -297,6 +297,12 @@ inline constexpr Translation kTranslations[] = {
       "Matches your HDR UI white level so the pre-HUD 3D buffer decodes to accurate nits when RenoDX sync is off (203 nits default).",
       "仅用于内部校准（不会调节 HUD 实际亮度）。\n"
       "当关闭 RenoDX 同步时，用于匹配 HDR 界面白点以准确解码 HUD 前 3D 缓冲区亮度（默认 203 尼特）。" },
+    { "Pre-UI Gamma Curve", "UI 前伽马曲线" },
+    { "sRGB", "sRGB" },
+    { "Gamma 2.2", "伽马 2.2" },
+    { "Gamma 2.4", "伽马 2.4" },
+    { "Gamma transfer curve used when decoding WuWa's Pre-UI FP16 buffer while RenoDX Sync is turned off (match RenoDX SwapChainGammaCorrection).",
+      "关闭 RenoDX 同步时用于解码鸣潮 UI 前 FP16 缓冲区的伽马传递曲线（请与 RenoDX 的 SwapChainGammaCorrection 保持一致）。" },
 
     // Shared EOTF Boost section (WuWa Section 2 & Standalone)
     { "2. FO32U2P HDR Brightness Boost", "2. FO32U2P HDR 亮度增强" },

@@ -1946,7 +1946,7 @@ int OSD_GetCellCharCore(int row, int col, float rawInputAPL, float outputAPL, fl
     }
     else if (row == 3 && col >= 11)
     {
-        int modeIdx = clamp(inputMode, 0, 3);
+        int modeIdx = (inputMode == APL_MODE_RENODX_PREUI) ? APL_MODE_SCRGB : clamp(inputMode, 0, 3);
         ch = OSD_MODES[modeIdx * 5 + (col - 11)];
     }
     else if (row == 4 && col >= 11)
@@ -1991,7 +1991,8 @@ float4 ComputeStatsOverlayBlendCore(
 
     if (texcoord.x >= left - padX && texcoord.x <= right + padX && texcoord.y >= top - padY && texcoord.y <= bottom + padY)
     {
-        float bgAlpha = 0.18 * osdBrightness;
+        float safeOsdBrt = clamp(osdBrightness, 0.01, 1.0);
+        float bgAlpha = 0.18 * safeOsdBrt;
         result = float4(0.0, 0.0, 0.0, bgAlpha);
 
         float2 local = texcoord - float2(left, top);
@@ -2005,7 +2006,8 @@ float4 ComputeStatsOverlayBlendCore(
         if (row >= 0 && row < osdRows && col >= 0 && col < 16 &&
             cellUV.x >= 0.0 && cellUV.x < 1.0 && cellUV.y >= 0.0 && cellUV.y < 1.0)
         {
-            int ch = OSD_GetCellCharCore(row, col, rawInputAPL, outputAPL, maxSceneNits, inputMode, aplMetricMode);
+            int displayMode = (inputMode == APL_MODE_RENODX_PREUI) ? APL_MODE_SCRGB : clamp(inputMode, 0, 3);
+            int ch = OSD_GetCellCharCore(row, col, rawInputAPL, outputAPL, maxSceneNits, displayMode, aplMetricMode);
             int gx = clamp(int(cellUV.x * 3.0), 0, 2);
             int gy = clamp(int((1.0 - cellUV.y) * 5.0), 0, 4);
             float glyphMask = float((OSD_GLYPHS[ch] >> uint(gx + gy * 3)) & 1u);
@@ -2015,10 +2017,18 @@ float4 ComputeStatsOverlayBlendCore(
             else if (row == 1) rowColor = float3(1.00, 0.90, 0.18);
             else if (row == 2) rowColor = float3(0.60, 0.85, 1.00);
             else if (row == 4) rowColor = float3(1.00, 0.70, 0.95);
-            else if (inputMode >= APL_MODE_SDR) rowColor = float3(1.00, 0.45, 0.35);
-            rowColor *= osdBrightness;
+            else if (displayMode >= APL_MODE_SDR) rowColor = float3(1.00, 0.45, 0.35);
 
-            result = float4(rowColor * glyphMask, lerp(bgAlpha, 1.0, glyphMask));
+            // Calibrate physical OSD luminance identically across PQ and scRGB (200 nits at default 0.50,
+            // 400 nits cap at 1.00 — never burning 10,000 nits in PQ) while keeping SDR in [0, 1].
+            float targetNits = clamp(osdBrightness, 0.05, 1.0) * 400.0;
+            float3 encodedColor = saturate(rowColor * safeOsdBrt);
+            if (displayMode == APL_MODE_PQ)
+                encodedColor = LinearToPQBT2100(saturate((rowColor * targetNits) * 0.0001));
+            else if (displayMode == APL_MODE_SCRGB)
+                encodedColor = rowColor * (targetNits * (1.0 / 80.0));
+
+            result = float4(encodedColor * glyphMask, lerp(bgAlpha, 1.0, glyphMask));
         }
     }
 
@@ -3298,12 +3308,12 @@ float ApplyBT2390EETFToNits(float inputNits, float sourcePeakNits, float targetP
 float GetDigit(int digit, float2 uv)
 {
     float result = 0.0;
-    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0)
+    if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0)
     {
         int patterns[10] = { 31599, 9362, 29671, 29391, 23497, 31183, 31215, 29257, 31727, 31695 };
         int num = patterns[clamp(digit, 0, 9)];
-        int x = int(uv.x * 3.0);
-        int y = int((1.0 - uv.y) * 5.0);
+        int x = clamp(int(uv.x * 3.0), 0, 2);
+        int y = clamp(int((1.0 - uv.y) * 5.0), 0, 4);
         result = float((uint(num) >> uint(x + y * 3)) & 1u);
     }
     return result;

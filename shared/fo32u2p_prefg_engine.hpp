@@ -314,6 +314,7 @@ struct ProxyDetectorState {
         bool     saw_eof_present      = false;
         bool     learned_counted      = false;
         bool     retired_this_frame   = false;
+        bool     clean_for_screenshot = false;
     };
 
     std::mutex mutex;

@@ -92,7 +92,6 @@ using fo32_runtime::AtomicUpdateIniSection;
 using fo32_runtime::CheckD3D12TypedUavLoadSupport;
 using fo32_runtime::DetectSwapchainInputMode;
 using fo32_runtime::GetPresetPathString;
-using fo32_runtime::IsScreenshotHotkeyPressed;
 using fo32_runtime::IsSwapchainHdrFormat;
 using fo32_runtime::NormalizeColorViewFormat;
 using fo32_runtime::ReadIniSectionFromFile;
@@ -126,7 +125,8 @@ void LoadSettings(effect_runtime *runtime) {
         g_loaded_preset_path.clear();
     }
 
-    loaded.hook_timing = std::clamp(loaded.hook_timing, 0, 1);
+    if (loaded.hook_timing != 0 && loaded.hook_timing != 1)
+        loaded.hook_timing = 0; // Map WuWa Before-HUD (2) or unknown values to fast Automatic (Pre-FG)
     g_cfg = loaded;
     RefreshFastAtomicsLocked();
 }
@@ -135,6 +135,7 @@ void SaveSettingsLocked(effect_runtime *runtime) {
     const auto pairs = fo32_runtime::SerializeEotfConfigPairs(g_cfg);
     const std::string preset_path = GetPresetPathString(runtime);
     if (!preset_path.empty()) {
+        fo32_runtime::FlushReShadePresetBeforeWrite(runtime);
         if (AtomicUpdateIniSection(preset_path, kConfigSection, pairs))
             return;
     }
@@ -143,12 +144,12 @@ void SaveSettingsLocked(effect_runtime *runtime) {
 }
 
 // ============================================================================
-// 3. Screenshot Hotkey & Clean Frame Capture State (Fix #1)
+// 3. Screenshot Hotkey & Deferred Clean-Frame Capture State (Fix #1)
 // ============================================================================
 
-std::atomic<bool> g_screenshot_pending_next_present{ false };
-std::atomic<bool> g_screenshot_active_this_present{ false };
-std::atomic<int>  g_screenshot_arm_presents{ 0 };
+fo32_runtime::DeferredScreenshotController g_shot_ctrl;
+
+void OnSuppressScreenshotOverlay(effect_runtime *runtime);
 
 // ============================================================================
 // 4. GPU Resource Helpers & Pipeline State
@@ -252,6 +253,7 @@ struct StageGpu {
 struct IoRingResources {
     Tex2D    src[2];       // 2-slot un-boosted native frame capture ring
     Tex2D    out_boost;    // Dedicated boosted UAV output target
+    Tex2D    shot_backup;  // Lazy deferred-screenshot backup (Present-thread only; isolated from render-thread out_boost)
     uint32_t width  = 0;
     uint32_t height = 0;
     format   fmt    = format::unknown;
@@ -736,6 +738,7 @@ bool IsOwnInternalTextureHandleLocked(uint64_t h) {
     if (h == g_gpu.io.src[0].res.handle ||
         h == g_gpu.io.src[1].res.handle ||
         h == g_gpu.io.out_boost.res.handle ||
+        h == g_gpu.io.shot_backup.res.handle ||
         h == g_gpu.ts_readback.handle)
         return true;
     if (h == g_gpu.tex_row_hist_count.res.handle ||
@@ -922,6 +925,7 @@ void DestroyResolutionTexturesLocked(device *dev, bool defer_d3d12 = true) {
     RetireTexLocked(dev, g_gpu.io.src[0], defer_d3d12);
     RetireTexLocked(dev, g_gpu.io.src[1], defer_d3d12);
     RetireTexLocked(dev, g_gpu.io.out_boost, defer_d3d12);
+    RetireTexLocked(dev, g_gpu.io.shot_backup, defer_d3d12);
     g_gpu.io.width = 0;
     g_gpu.io.height = 0;
     g_gpu.io.fmt = format::unknown;
@@ -1152,6 +1156,7 @@ bool EnsureResolutionTexturesLocked(device *dev, uint32_t w, uint32_t h, format 
         RetireTexLocked(dev, g_gpu.io.src[0], true);
         RetireTexLocked(dev, g_gpu.io.src[1], true);
         RetireTexLocked(dev, g_gpu.io.out_boost, true);
+        RetireTexLocked(dev, g_gpu.io.shot_backup, true);
 
         for (int s = 0; s < 2; ++s) {
             if (!CreateTex(dev, w, h, norm_fmt,
@@ -1163,7 +1168,7 @@ bool EnsureResolutionTexturesLocked(device *dev, uint32_t w, uint32_t h, format 
             }
         }
         if (!CreateTex(dev, w, h, norm_fmt,
-                       resource_usage::unordered_access | resource_usage::copy_source,
+                       resource_usage::unordered_access | resource_usage::copy_source | resource_usage::copy_dest,
                        resource_usage::unordered_access, false, true, g_gpu.io.out_boost, "FO32_OutBoost")) {
             DestroyResolutionTexturesLocked(dev, true);
             return false;
@@ -2407,7 +2412,8 @@ void DispatchStage(command_list *cmd, const StageGpu &st, const AddonCB &cb,
 bool RunBoostOnTarget(command_list *cmd, resource target_res, resource_usage target_state,
                       bool is_immediate, command_queue *imm_queue, bool capture_only,
                       const std::vector<DerivedReplayTarget> *hudless_replays = nullptr,
-                      HudlessReplayStats *out_hl_stats = nullptr) {
+                      HudlessReplayStats *out_hl_stats = nullptr,
+                      bool force_clean_copy = false) {
     if (!cmd || !target_res.handle) return false;
     ScopedAddonDispatch dispatch_guard;
     device *dev = cmd->get_device();
@@ -2445,10 +2451,7 @@ bool RunBoostOnTarget(command_list *cmd, resource target_res, resource_usage tar
     }
 
     const bool need_clean_shot_copy =
-        cfg_snap.exclude_from_screenshots &&
-        (capture_only ||
-         g_screenshot_pending_next_present.load(std::memory_order_acquire) ||
-         g_screenshot_active_this_present.load(std::memory_order_acquire));
+        cfg_snap.exclude_from_screenshots && (capture_only || force_clean_copy);
 
     const resource_view direct_srv = (!need_clean_shot_copy)
         ? GetOrCreateTargetSrvLocked(dev, target_res, tdesc, is_swapchain_bb)
@@ -2493,7 +2496,7 @@ bool RunBoostOnTarget(command_list *cmd, resource target_res, resource_usage tar
             g_gpu.io.slot_fence_val[slot] = 0;
             g_gpu.last_imm_src_slot = slot;
         }
-    } else {
+    } else if (!g_shot_ctrl.IsCaptureActive()) {
         // Normal zero-copy frame: do not expose stale io.src buffers from an older scene
         g_gpu.io.slot_valid[0] = false;
         g_gpu.io.slot_valid[1] = false;
@@ -2866,8 +2869,8 @@ bool RunBoostOnTarget(command_list *cmd, resource target_res, resource_usage tar
                     bool scratch_copied = false;
                     const auto copy_ht_to_scratch = [&]() -> bool {
                         if (scratch_copied) return true;
-                        if (need_clean_shot_copy || !hl_scratch_tex.srv.handle ||
-                            h_norm_fmt != g_gpu.io.fmt)
+                        if (need_clean_shot_copy || g_shot_ctrl.IsCaptureActive() ||
+                            !hl_scratch_tex.srv.handle || h_norm_fmt != g_gpu.io.fmt)
                             return false;
                         // Invalidate clean-screenshot state on the scratch slot so Pre-UI HUDLess pixels
                         // can never be served as a Post-UI clean screenshot on Present.
@@ -3190,13 +3193,16 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
         }
 
         if (should_trigger) {
-            const bool capture_only = g_screenshot_pending_next_present.load(std::memory_order_acquire) ||
-                                      !g_addon_active_fast.load(std::memory_order_acquire);
+            const bool claimed_clean = g_shot_ctrl.TryClaimCleanSlotCapture();
+            const bool capture_only =
+                !g_addon_active_fast.load(std::memory_order_acquire) ||
+                (claimed_clean && g_shot_ctrl.IsImmediateFallback());
             HudlessReplayStats hl_stats{};
             hl_stats.pruned_consumed = diag_pruned_consumed;
             const bool ran = RunBoostOnTarget(cmd, resources[i], n, false, nullptr, capture_only,
                                               hudless_replays.empty() ? nullptr : &hudless_replays,
-                                              diag_on ? &hl_stats : nullptr);
+                                              diag_on ? &hl_stats : nullptr,
+                                              /*force_clean_copy=*/claimed_clean);
             if (ran) {
                 g_gpu.running_prefg.store(true, std::memory_order_release);
                 if (diag_on) {
@@ -3249,6 +3255,8 @@ void OnBarrier(command_list *cmd, uint32_t count, const resource *resources,
                     }
                 }
             } else {
+                if (claimed_clean)
+                    g_shot_ctrl.ReleaseCleanSlotClaim();
                 std::lock_guard<std::mutex> dlock(g_det.mutex);
                 auto sit = g_det.ring_slots.find(rh);
                 if (sit != g_det.ring_slots.end())
@@ -3473,12 +3481,14 @@ void OnInitEffectRuntime(effect_runtime *runtime) {
         g_is_d3d12_fast.store(runtime->get_device()->get_api() == device_api::d3d12, std::memory_order_release);
     if (command_queue *q = runtime->get_command_queue())
         g_queue.store(q, std::memory_order_release);
+    g_shot_ctrl.InvalidateHotkeyCache();
     LoadSettings(runtime);
 }
 
 void OnDestroyEffectRuntime(effect_runtime *runtime) {
     effect_runtime *expected = runtime;
-    g_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    if (g_runtime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+        g_shot_ctrl.CancelAndUnregister(OnSuppressScreenshotOverlay);
 }
 
 void OnDestroyCommandQueue(command_queue *queue) {
@@ -3695,9 +3705,250 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
         PollTelemetryOnPresentLocked(queue, dev, native_eof_tick);
     }
 
-    // Mandatory Fix #1: Clean ReShade screenshot substitution on Present P_b BEFORE ReShade captures Before & After
-    if (g_screenshot_pending_next_present.load(std::memory_order_acquire)) {
-        g_screenshot_active_this_present.store(true, std::memory_order_release);
+    // Mandatory Fix #1: Deferred Clean-Frame Screenshot Capture (Pre-FG & 2x/3x/4x MFG)
+    // Detect KeyScreenshot on Present P_a BEFORE runtime::on_present() runs so we can suppress
+    // ReShade's immediate boosted P_b capture and save an untouched native frame on P_clean.
+    effect_runtime *rt = g_runtime.load(std::memory_order_acquire);
+    bool armed_this_present = false;
+    if (rt && g_shot_ctrl.CanArmNewCapture() && g_addon_active_fast.load(std::memory_order_acquire)) {
+        bool excl_shot = true;
+        {
+            std::lock_guard<std::mutex> lock(g_cfg_mutex);
+            excl_shot = g_cfg.exclude_from_screenshots;
+        }
+        if (excl_shot && g_shot_ctrl.IsHotkeyPressedCached(rt)) {
+            armed_this_present = true;
+            if (was_prefg && !use_standard) {
+                {
+                    std::lock_guard<std::mutex> glock(g_gpu.mutex);
+                    g_gpu.io.slot_valid[0] = false;
+                    g_gpu.io.slot_valid[1] = false;
+                    g_gpu.io.last_captured_slot = -1;
+                }
+                g_shot_ctrl.ArmDeferred(OnSuppressScreenshotOverlay);
+            } else {
+                g_shot_ctrl.ArmImmediateStandardChecked(OnSuppressScreenshotOverlay);
+            }
+        }
+    }
+
+    auto find_clean_slot_locked = [&](const resource_desc &bb_desc) -> int {
+        const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
+        if (g_gpu.io.width != bb_desc.texture.width ||
+            g_gpu.io.height != bb_desc.texture.height ||
+            g_gpu.io.fmt != bb_norm)
+            return -1;
+        const int newest = g_gpu.io.last_captured_slot;
+        if (newest != 0 && newest != 1)
+            return -1;
+        const int older = newest ^ 1;
+        if (g_gpu.io.slot_valid[newest] &&
+            IsQueueFenceCompletedLocked(dev, g_gpu.io.slot_fence_token[newest], g_gpu.io.slot_fence_val[newest]))
+            return newest;
+        if (g_gpu.io.slot_valid[older] &&
+            IsQueueFenceCompletedLocked(dev, g_gpu.io.slot_fence_token[older], g_gpu.io.slot_fence_val[older]))
+            return older;
+        if (g_gpu.io.slot_valid[newest] &&
+            WaitQueueFenceLocked(dev, g_gpu.io.slot_fence_token[newest], g_gpu.io.slot_fence_val[newest], 5000000ull))
+            return newest;
+        return -1;
+    };
+
+    auto run_inverse_strip_locked = [&](command_queue *target_q, const resource_desc &bb_desc, const AddonConfig &cfg_snap) -> bool {
+        if (!cfg_snap.enable_eotf_boost ||
+            !g_gpu.st_inv_shot.pipe.handle ||
+            !g_gpu.tex_apl.res.handle ||
+            !g_gpu.tex_boost_params.res.handle ||
+            !g_gpu.tex_pq_frame_nits.res.handle ||
+            !g_gpu.io.src[0].res.handle ||
+            !g_gpu.io.out_boost.res.handle)
+            return false;
+        const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
+        if (g_gpu.io.width != bb_desc.texture.width ||
+            g_gpu.io.height != bb_desc.texture.height ||
+            g_gpu.io.fmt != bb_norm)
+            return false;
+        const int eff_mode = DetectSwapchainInputMode(
+            static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
+            bb_desc.texture.format);
+        if (eff_mode >= 2)
+            return false;
+        command_list *imm = target_q ? target_q->get_immediate_command_list() : nullptr;
+        if (!imm)
+            return false;
+        ScopedAddonDispatch dispatch_guard;
+        const bool is_d3d11 = !g_gpu.is_d3d12;
+        D3D11CSBackup d3d11_save;
+        if (is_d3d11)
+            d3d11_save.Save(imm);
+
+        const resource in_res[2] = { backbuffer, g_gpu.io.src[0].res };
+        const resource_usage in_old[2] = { resource_usage::present, resource_usage::shader_resource };
+        const resource_usage in_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+        EmitSafeBarriers(imm, 2, in_res, in_old, in_mid);
+        imm->copy_resource(backbuffer, g_gpu.io.src[0].res);
+        const resource_usage in_done[2] = { resource_usage::present, resource_usage::shader_resource };
+        EmitSafeBarriers(imm, 2, in_res, in_mid, in_done);
+
+        const resource meta_res[3] = {
+            g_gpu.tex_apl.res, g_gpu.tex_boost_params.res, g_gpu.tex_pq_frame_nits.res
+        };
+        const resource_usage u_uav[3] = {
+            resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access
+        };
+        const resource_usage u_srv[3] = {
+            resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource
+        };
+        EmitSafeBarriers(imm, 3, meta_res, u_uav, u_srv);
+
+        const auto elapsed_ms = static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - g_gpu.start_time).count());
+        const AddonCB cb = BuildAddonCB(bb_desc.texture.width, bb_desc.texture.height,
+                                        bb_desc.texture.format, cfg_snap, eff_mode, elapsed_ms);
+        const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
+        const resource_view srvs[4] = {
+            g_gpu.io.src[0].srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv
+        };
+        const resource_view uavs[1] = { g_gpu.io.out_boost.uav };
+        DispatchStage(imm, g_gpu.st_inv_shot, cb, srvs, 4, uavs, 1, smps,
+                      (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1,
+                      is_d3d11, d3d11_save.ctx);
+
+        EmitSafeBarriers(imm, 3, meta_res, u_srv, u_uav);
+
+        const resource out_res[2] = { g_gpu.io.out_boost.res, backbuffer };
+        const resource_usage out_old[2] = { resource_usage::unordered_access, resource_usage::present };
+        const resource_usage out_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
+        EmitSafeBarriers(imm, 2, out_res, out_old, out_mid);
+        imm->copy_resource(g_gpu.io.out_boost.res, backbuffer);
+        const resource_usage out_done[2] = { resource_usage::unordered_access, resource_usage::present };
+        EmitSafeBarriers(imm, 2, out_res, out_mid, out_done);
+
+        if (is_d3d11)
+            d3d11_save.Restore();
+        target_q->flush_immediate_command_list();
+        return true;
+    };
+
+    if (!armed_this_present && g_shot_ctrl.IsWaitingForClean()) {
+        if (!rt) {
+            g_shot_ctrl.CompleteCapture();
+        } else {
+            AddonConfig cfg_snap;
+            {
+                std::lock_guard<std::mutex> lock(g_cfg_mutex);
+                cfg_snap = g_cfg;
+            }
+            const resource_desc bb_desc = dev->get_resource_desc(backbuffer);
+            int chosen_slot = -1;
+            {
+                std::lock_guard<std::mutex> glock(g_gpu.mutex);
+                chosen_slot = find_clean_slot_locked(bb_desc);
+            }
+            const int waited = g_shot_ctrl.wait_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
+            const bool timed_out = (waited >= fo32_runtime::DeferredScreenshotController::kMaxWaitPresents);
+
+            if (chosen_slot >= 0 || timed_out || use_standard) {
+                command_queue *shot_q = rt->get_command_queue() ? rt->get_command_queue() : queue;
+                const bool any_fx = fo32_runtime::HasActiveFxTechniques(rt);
+                const bool save_before = fo32_runtime::ReadReShadeScreenshotBool(rt, "SaveBeforeShot", false);
+                const bool save_overlay = fo32_runtime::ReadReShadeScreenshotBool(rt, "SaveOverlayShot", false);
+                const bool want_overlay = save_overlay && g_shot_ctrl.overlay_open.load(std::memory_order_acquire);
+                const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
+                bool backed_up_boosted = false;
+
+                if (chosen_slot >= 0) {
+                    std::lock_guard<std::mutex> glock(g_gpu.mutex);
+                    if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
+                        ScopedAddonDispatch dispatch_guard;
+                        // Isolate boosted backup in a Present-thread-only texture so render-thread OnBarrier
+                        // can never clobber it, and never overwrite cur_bb after draw_gui() when want_overlay.
+                        bool can_backup = !any_fx && !want_overlay;
+                        if (can_backup &&
+                            (!g_gpu.io.shot_backup.valid() ||
+                             g_gpu.io.shot_backup.width != bb_desc.texture.width ||
+                             g_gpu.io.shot_backup.height != bb_desc.texture.height ||
+                             g_gpu.io.shot_backup.fmt != bb_norm)) {
+                            RetireTexLocked(dev, g_gpu.io.shot_backup, true);
+                            can_backup = CreateTex(
+                                dev, bb_desc.texture.width, bb_desc.texture.height, bb_norm,
+                                resource_usage::copy_dest | resource_usage::copy_source,
+                                resource_usage::copy_source, false, false,
+                                g_gpu.io.shot_backup, "FO32_ShotBackup");
+                        }
+                        if (can_backup && g_gpu.io.shot_backup.valid()) {
+                            EmitSafeBarrierPair(imm,
+                                backbuffer, resource_usage::present, resource_usage::copy_source,
+                                g_gpu.io.shot_backup.res, resource_usage::copy_source, resource_usage::copy_dest);
+                            imm->copy_resource(backbuffer, g_gpu.io.shot_backup.res);
+                            const resource b_res[3] = {
+                                backbuffer, g_gpu.io.shot_backup.res, g_gpu.io.src[chosen_slot].res
+                            };
+                            const resource_usage b_old[3] = {
+                                resource_usage::copy_source, resource_usage::copy_dest, resource_usage::shader_resource
+                            };
+                            const resource_usage b_new[3] = {
+                                resource_usage::copy_dest, resource_usage::copy_source, resource_usage::copy_source
+                            };
+                            EmitSafeBarriers(imm, 3, b_res, b_old, b_new);
+                            backed_up_boosted = true;
+                        } else {
+                            EmitSafeBarrierPair(imm,
+                                g_gpu.io.src[chosen_slot].res, resource_usage::shader_resource, resource_usage::copy_source,
+                                backbuffer, resource_usage::present, resource_usage::copy_dest);
+                        }
+                        imm->copy_resource(g_gpu.io.src[chosen_slot].res, backbuffer);
+                        EmitSafeBarrierPair(imm,
+                            g_gpu.io.src[chosen_slot].res, resource_usage::copy_source, resource_usage::shader_resource,
+                            backbuffer, resource_usage::copy_dest, resource_usage::present);
+                        shot_q->flush_immediate_command_list();
+                    }
+                    g_gpu.io.slot_valid[0] = false;
+                    g_gpu.io.slot_valid[1] = false;
+                    g_gpu.io.last_captured_slot = -1;
+                } else if (!use_standard) {
+                    std::lock_guard<std::mutex> glock(g_gpu.mutex);
+                    run_inverse_strip_locked(shot_q, bb_desc, cfg_snap);
+                }
+
+                g_shot_ctrl.BeginShotSequence(rt);
+                char post_buf[48] = {};
+                if (!any_fx) {
+                    {
+                        ScopedAddonDispatch dispatch_guard;
+                        rt->save_screenshot(g_shot_ctrl.FormatDeferredPostfix(nullptr, post_buf, sizeof(post_buf)));
+                    }
+                    if (want_overlay) {
+                        g_shot_ctrl.pending_overlay_shot.store(true, std::memory_order_release);
+                    } else if (backed_up_boosted) {
+                        std::lock_guard<std::mutex> glock(g_gpu.mutex);
+                        if (g_gpu.io.shot_backup.valid() &&
+                            g_gpu.io.shot_backup.width == bb_desc.texture.width &&
+                            g_gpu.io.shot_backup.height == bb_desc.texture.height &&
+                            g_gpu.io.shot_backup.fmt == bb_norm) {
+                            if (command_list *imm = shot_q ? shot_q->get_immediate_command_list() : nullptr) {
+                                ScopedAddonDispatch dispatch_guard;
+                                EmitSafeBarrier(imm, backbuffer, resource_usage::present, resource_usage::copy_dest);
+                                imm->copy_resource(g_gpu.io.shot_backup.res, backbuffer);
+                                EmitSafeBarrier(imm, backbuffer, resource_usage::copy_dest, resource_usage::present);
+                                shot_q->flush_immediate_command_list();
+                            }
+                        }
+                    }
+                } else {
+                    g_shot_ctrl.pending_before_fx_shot.store(save_before, std::memory_order_release);
+                    g_shot_ctrl.pending_after_fx_save_before.store(save_before, std::memory_order_release);
+                    g_shot_ctrl.pending_after_fx_shot.store(true, std::memory_order_release);
+                    g_shot_ctrl.pending_overlay_shot.store(want_overlay, std::memory_order_release);
+                }
+                g_shot_ctrl.CompleteCapture();
+                return;
+            }
+            // Still waiting on a generated FG frame: leave backbuffer untouched (0 flicker) and do not save yet.
+        }
+    } else if (!armed_this_present && g_shot_ctrl.IsImmediateFallback()) {
+        g_shot_ctrl.active_this_present_pb.store(true, std::memory_order_release);
 
         if (was_prefg) {
             AddonConfig cfg_snap;
@@ -3707,108 +3958,21 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
             }
             std::lock_guard<std::mutex> glock(g_gpu.mutex);
             const resource_desc bb_desc = dev->get_resource_desc(backbuffer);
-            const format bb_norm = NormalizeColorViewFormat(bb_desc.texture.format);
-            if (g_gpu.io.width == bb_desc.texture.width && g_gpu.io.height == bb_desc.texture.height &&
-                g_gpu.io.fmt == bb_norm) {
-                int chosen_slot = -1;
-                const int newest = g_gpu.io.last_captured_slot;
-                if (newest == 0 || newest == 1) {
-                    const int older = newest ^ 1;
-                    if (g_gpu.io.slot_valid[newest] &&
-                        IsQueueFenceCompletedLocked(dev, g_gpu.io.slot_fence_token[newest], g_gpu.io.slot_fence_val[newest])) {
-                        chosen_slot = newest;
-                    } else if (g_gpu.io.slot_valid[older] &&
-                               IsQueueFenceCompletedLocked(dev, g_gpu.io.slot_fence_token[older], g_gpu.io.slot_fence_val[older])) {
-                        chosen_slot = older;
-                    } else if (g_gpu.io.slot_valid[newest]) {
-                        // Brief bounded wait (up to 5 ms) if frame-0 capture is still finishing on its owning queue
-                        if (WaitQueueFenceLocked(dev, g_gpu.io.slot_fence_token[newest], g_gpu.io.slot_fence_val[newest], 5000000ull))
-                            chosen_slot = newest;
-                    }
+            const int chosen_slot = find_clean_slot_locked(bb_desc);
+            if (chosen_slot >= 0) {
+                if (command_list *imm = queue->get_immediate_command_list()) {
+                    ScopedAddonDispatch dispatch_guard;
+                    EmitSafeBarrierPair(imm,
+                        g_gpu.io.src[chosen_slot].res, resource_usage::shader_resource, resource_usage::copy_source,
+                        backbuffer, resource_usage::present, resource_usage::copy_dest);
+                    imm->copy_resource(g_gpu.io.src[chosen_slot].res, backbuffer);
+                    EmitSafeBarrierPair(imm,
+                        g_gpu.io.src[chosen_slot].res, resource_usage::copy_source, resource_usage::shader_resource,
+                        backbuffer, resource_usage::copy_dest, resource_usage::present);
+                    queue->flush_immediate_command_list();
                 }
-
-                if (chosen_slot >= 0) {
-                    command_list *imm = queue->get_immediate_command_list();
-                    if (imm) {
-                        ScopedAddonDispatch dispatch_guard;
-                        const resource copy_res[2] = { g_gpu.io.src[chosen_slot].res, backbuffer };
-                        const resource_usage old_u[2] = { resource_usage::shader_resource, resource_usage::present };
-                        const resource_usage mid_u[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-                        EmitSafeBarriers(imm, 2, copy_res, old_u, mid_u);
-                        imm->copy_resource(g_gpu.io.src[chosen_slot].res, backbuffer);
-                        const resource_usage done_u[2] = { resource_usage::shader_resource, resource_usage::present };
-                        EmitSafeBarriers(imm, 2, copy_res, mid_u, done_u);
-                        queue->flush_immediate_command_list();
-                    }
-                } else if (cfg_snap.enable_eotf_boost &&
-                           g_gpu.st_inv_shot.pipe.handle &&
-                           g_gpu.tex_apl.res.handle &&
-                           g_gpu.tex_boost_params.res.handle &&
-                           g_gpu.tex_pq_frame_nits.res.handle &&
-                           g_gpu.io.src[0].res.handle &&
-                           g_gpu.io.out_boost.res.handle) {
-                    // Generated frame under 2x/3x/4x FG before next native OnBarrier:
-                    // strip boost analytically via 16-step monotonic bisection (0.000 ms cost during normal play).
-                    const int eff_mode = DetectSwapchainInputMode(
-                        static_cast<color_space>(g_gpu.bb_color_space.load(std::memory_order_acquire)),
-                        bb_desc.texture.format);
-                    if (eff_mode < 2) {
-                        if (command_list *imm = queue->get_immediate_command_list()) {
-                            ScopedAddonDispatch dispatch_guard;
-                            const bool is_d3d11 = !g_gpu.is_d3d12;
-                            D3D11CSBackup d3d11_save;
-                            if (is_d3d11)
-                                d3d11_save.Save(imm);
-
-                            const resource in_res[2] = { backbuffer, g_gpu.io.src[0].res };
-                            const resource_usage in_old[2] = { resource_usage::present, resource_usage::shader_resource };
-                            const resource_usage in_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-                            EmitSafeBarriers(imm, 2, in_res, in_old, in_mid);
-                            imm->copy_resource(backbuffer, g_gpu.io.src[0].res);
-                            const resource_usage in_done[2] = { resource_usage::present, resource_usage::shader_resource };
-                            EmitSafeBarriers(imm, 2, in_res, in_mid, in_done);
-
-                            const resource meta_res[3] = {
-                                g_gpu.tex_apl.res, g_gpu.tex_boost_params.res, g_gpu.tex_pq_frame_nits.res
-                            };
-                            const resource_usage u_uav[3] = {
-                                resource_usage::unordered_access, resource_usage::unordered_access, resource_usage::unordered_access
-                            };
-                            const resource_usage u_srv[3] = {
-                                resource_usage::shader_resource, resource_usage::shader_resource, resource_usage::shader_resource
-                            };
-                            EmitSafeBarriers(imm, 3, meta_res, u_uav, u_srv);
-
-                            const auto elapsed_ms = static_cast<uint32_t>(
-                                std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now() - g_gpu.start_time).count());
-                            const AddonCB cb = BuildAddonCB(bb_desc.texture.width, bb_desc.texture.height,
-                                                            bb_desc.texture.format, cfg_snap, eff_mode, elapsed_ms);
-                            const sampler smps[2] = { g_gpu.smp_point, g_gpu.smp_linear };
-                            const resource_view srvs[4] = {
-                                g_gpu.io.src[0].srv, g_gpu.tex_apl.srv, g_gpu.tex_boost_params.srv, g_gpu.tex_pq_frame_nits.srv
-                            };
-                            const resource_view uavs[1] = { g_gpu.io.out_boost.uav };
-                            DispatchStage(imm, g_gpu.st_inv_shot, cb, srvs, 4, uavs, 1, smps,
-                                          (cb.BufferWidth + 15u) / 16u, (cb.BufferHeight + 15u) / 16u, 1,
-                                          is_d3d11, d3d11_save.ctx);
-
-                            EmitSafeBarriers(imm, 3, meta_res, u_srv, u_uav);
-
-                            const resource out_res[2] = { g_gpu.io.out_boost.res, backbuffer };
-                            const resource_usage out_old[2] = { resource_usage::unordered_access, resource_usage::present };
-                            const resource_usage out_mid[2] = { resource_usage::copy_source, resource_usage::copy_dest };
-                            EmitSafeBarriers(imm, 2, out_res, out_old, out_mid);
-                            imm->copy_resource(g_gpu.io.out_boost.res, backbuffer);
-                            const resource_usage out_done[2] = { resource_usage::unordered_access, resource_usage::present };
-                            EmitSafeBarriers(imm, 2, out_res, out_mid, out_done);
-
-                            if (is_d3d11)
-                                d3d11_save.Restore();
-                            queue->flush_immediate_command_list();
-                        }
-                    }
-                }
+            } else {
+                run_inverse_strip_locked(queue, bb_desc, cfg_snap);
             }
         }
         return; // Skip Standard boost on Present P_b too
@@ -3851,6 +4015,78 @@ void OnPresent(command_queue *queue, swapchain *sc, const rect *, const rect *, 
     }
 }
 
+void OnSuppressScreenshotOverlay(effect_runtime *runtime) {
+    if (!runtime) return;
+    if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire)) {
+        if (runtime != primary_rt)
+            return;
+    }
+    g_shot_ctrl.OnOverlayTick();
+}
+
+bool OnReShadeOpenOverlay(effect_runtime *runtime, bool open, input_source) {
+    if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire)) {
+        if (runtime != primary_rt)
+            return false;
+    }
+    g_shot_ctrl.overlay_open.store(open, std::memory_order_release);
+    if (!open)
+        g_shot_ctrl.InvalidateHotkeyCache();
+    return false;
+}
+
+void OnReShadeBeginEffects(effect_runtime *runtime, command_list *cmd_list, resource_view rtv, resource_view) {
+    if (!g_shot_ctrl.pending_before_fx_shot.load(std::memory_order_acquire))
+        return;
+    if (!runtime) return;
+    if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire)) {
+        if (runtime != primary_rt)
+            return;
+    }
+    if (!g_shot_ctrl.pending_before_fx_shot.exchange(false, std::memory_order_acq_rel))
+        return;
+
+    device *dev = runtime->get_device();
+    const resource cur_bb = runtime->get_current_back_buffer();
+    const resource rtv_res = (dev && rtv.handle) ? dev->get_resource_from_view(rtv) : resource{ 0 };
+    const bool transition_bb = (cmd_list != nullptr && cur_bb.handle != 0 && rtv_res.handle == cur_bb.handle);
+
+    ScopedAddonDispatch dispatch_guard;
+    if (transition_bb)
+        EmitSafeBarrier(cmd_list, cur_bb, resource_usage::render_target, resource_usage::present);
+    char post_buf[48] = {};
+    runtime->save_screenshot(g_shot_ctrl.FormatDeferredPostfix("Before", post_buf, sizeof(post_buf)));
+    if (transition_bb)
+        EmitSafeBarrier(cmd_list, cur_bb, resource_usage::present, resource_usage::render_target);
+}
+
+void OnReShadeFinishEffects(effect_runtime *runtime, command_list *cmd_list, resource_view rtv, resource_view) {
+    if (!g_shot_ctrl.pending_after_fx_shot.load(std::memory_order_acquire))
+        return;
+    if (!runtime) return;
+    if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire)) {
+        if (runtime != primary_rt)
+            return;
+    }
+    if (!g_shot_ctrl.pending_after_fx_shot.exchange(false, std::memory_order_acq_rel))
+        return;
+
+    device *dev = runtime->get_device();
+    const resource cur_bb = runtime->get_current_back_buffer();
+    const resource rtv_res = (dev && rtv.handle) ? dev->get_resource_from_view(rtv) : resource{ 0 };
+    const bool transition_bb = (cmd_list != nullptr && cur_bb.handle != 0 && rtv_res.handle == cur_bb.handle);
+    const bool save_before = g_shot_ctrl.pending_after_fx_save_before.exchange(false, std::memory_order_acq_rel);
+
+    ScopedAddonDispatch dispatch_guard;
+    if (transition_bb)
+        EmitSafeBarrier(cmd_list, cur_bb, resource_usage::render_target, resource_usage::present);
+    char post_buf[48] = {};
+    runtime->save_screenshot(
+        g_shot_ctrl.FormatDeferredPostfix(save_before ? "After" : nullptr, post_buf, sizeof(post_buf)));
+    if (transition_bb)
+        EmitSafeBarrier(cmd_list, cur_bb, resource_usage::present, resource_usage::render_target);
+}
+
 void OnReShadePresent(effect_runtime *runtime) {
     if (!runtime) return;
     if (effect_runtime *primary_rt = g_runtime.load(std::memory_order_acquire)) {
@@ -3858,29 +4094,27 @@ void OnReShadePresent(effect_runtime *runtime) {
             return;
     }
 
-    // Clear screenshot bypass ONLY AFTER Present P_b's synchronous Before & After captures completed
-    if (g_screenshot_active_this_present.load(std::memory_order_acquire)) {
-        g_screenshot_active_this_present.store(false, std::memory_order_release);
-        g_screenshot_pending_next_present.store(false, std::memory_order_release);
-        g_screenshot_arm_presents.store(0, std::memory_order_release);
-    } else if (g_screenshot_pending_next_present.load(std::memory_order_acquire)) {
-        const int age = g_screenshot_arm_presents.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (age > 4) {
-            g_screenshot_pending_next_present.store(false, std::memory_order_release);
-            g_screenshot_arm_presents.store(0, std::memory_order_release);
-        }
+    // Safety net if ReShade skipped render_effects (e.g. while effects were reloading)
+    if (g_shot_ctrl.pending_before_fx_shot.exchange(false, std::memory_order_acq_rel)) {
+        char post_buf[48] = {};
+        ScopedAddonDispatch dispatch_guard;
+        runtime->save_screenshot(g_shot_ctrl.FormatDeferredPostfix("Before", post_buf, sizeof(post_buf)));
+    }
+    if (g_shot_ctrl.pending_after_fx_shot.exchange(false, std::memory_order_acq_rel)) {
+        const bool save_before = g_shot_ctrl.pending_after_fx_save_before.exchange(false, std::memory_order_acq_rel);
+        char post_buf[48] = {};
+        ScopedAddonDispatch dispatch_guard;
+        runtime->save_screenshot(
+            g_shot_ctrl.FormatDeferredPostfix(save_before ? "After" : nullptr, post_buf, sizeof(post_buf)));
     }
 
-    // Arm for Present P_b when user presses KeyScreenshot on Present P_a (while _input state is still live!)
-    bool excl_shot = true;
-    {
-        std::lock_guard<std::mutex> lock(g_cfg_mutex);
-        excl_shot = g_cfg.exclude_from_screenshots;
+    if (g_shot_ctrl.pending_overlay_shot.exchange(false, std::memory_order_acq_rel)) {
+        char post_buf[48] = {};
+        ScopedAddonDispatch dispatch_guard;
+        runtime->save_screenshot(g_shot_ctrl.FormatDeferredPostfix("Overlay", post_buf, sizeof(post_buf)));
     }
-    if (excl_shot && IsScreenshotHotkeyPressed(runtime)) {
-        g_screenshot_pending_next_present.store(true, std::memory_order_release);
-        g_screenshot_arm_presents.store(0, std::memory_order_release);
-    }
+
+    g_shot_ctrl.OnReShadePresentEnd(OnSuppressScreenshotOverlay);
 
     // Allocation-free preset path change check; reloads only when user switches ReShade presets
     bool preset_changed = false;
@@ -4485,13 +4719,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID) {
         reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
         reshade::register_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
         reshade::register_event<reshade::addon_event::present>(OnPresent);
+        reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnReShadeBeginEffects);
+        reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnReShadeFinishEffects);
         reshade::register_event<reshade::addon_event::reshade_present>(OnReShadePresent);
+        reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
         reshade::register_overlay(kOverlayTitle, DrawSettingsOverlay);
         break;
 
     case DLL_PROCESS_DETACH:
+        g_shot_ctrl.CancelAndUnregister(OnSuppressScreenshotOverlay);
         reshade::unregister_overlay(kOverlayTitle, DrawSettingsOverlay);
+        reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnReShadeOpenOverlay);
         reshade::unregister_event<reshade::addon_event::reshade_present>(OnReShadePresent);
+        reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(OnReShadeFinishEffects);
+        reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(OnReShadeBeginEffects);
         reshade::unregister_event<reshade::addon_event::present>(OnPresent);
         reshade::unregister_event<reshade::addon_event::execute_command_list>(OnExecuteCommandList);
         reshade::unregister_event<reshade::addon_event::barrier>(OnBarrier);
