@@ -23,9 +23,9 @@ echo ============================================================
 echo  High-Performance EOTF Boost Suite - Unified Visual Studio Build
 echo  1. shaders\EOTF_Boost_FO32U2P_F06_v3.fx
 echo  2. shaders\GlareBloom.fx
-echo  3. output\WuWa_GlareBloom.addon64            ^(GlareBloom^)
-echo  4. output\WuWa_GlareBloom_EOTF.addon64       ^(Glare + EOTF^)
-echo  5. output\FO32U2P_EOTF_PreFG.addon64         ^(Experimental^)
+echo  3. output\WuWa_GlareBloom_EOTF.addon64       ^(Unified EOTF Boost + WuWa Glare^)
+echo  4. output\FO32U2P_EOTF_PreFG.addon64         ^(Standalone EOTF Boost - Experimental^)
+echo  5. output\WuWa_GlareBloom.addon64            ^(WuWa GlareBloom Bonus Only^)
 echo ============================================================
 echo.
 
@@ -102,8 +102,8 @@ del /q "output\.tmp_addon_glare.obj" "output\.tmp_WuWa_GlareBloom.*" 2>nul
 echo [4/6] Compiling output\WuWa_GlareBloom.addon64 ^(WUWA_INCLUDE_EOTF=0^)...
 cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /utf-8 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DIMGUI_DISABLE_OBSOLETE_FUNCTIONS /DImTextureID=ImU64 /DWUWA_INCLUDE_EOTF=0 ^
-    /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\wuwa_glarebloom" /I"shared" ^
-    "addons\wuwa_glarebloom\addon_main.cpp" ^
+    /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\eotf_boost_wuwa_unified" /I"shared" ^
+    "addons\eotf_boost_wuwa_unified\addon_main.cpp" ^
     /Fo:"output\.tmp_addon_glare.obj" ^
     /Fe:"output\.tmp_WuWa_GlareBloom.addon64" ^
     /link /DEBUG:NONE /BREPRO /IMPLIB:"output\.tmp_WuWa_GlareBloom.lib" user32.lib
@@ -129,8 +129,8 @@ del /q "output\.tmp_addon_eotf.obj" "output\.tmp_WuWa_GlareBloom_EOTF.*" 2>nul
 echo [5/6] Compiling output\WuWa_GlareBloom_EOTF.addon64 ^(WUWA_INCLUDE_EOTF=1^)...
 cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /utf-8 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DIMGUI_DISABLE_OBSOLETE_FUNCTIONS /DImTextureID=ImU64 /DWUWA_INCLUDE_EOTF=1 ^
-    /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\wuwa_glarebloom" /I"shared" ^
-    "addons\wuwa_glarebloom\addon_main.cpp" ^
+    /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\eotf_boost_wuwa_unified" /I"shared" ^
+    "addons\eotf_boost_wuwa_unified\addon_main.cpp" ^
     /Fo:"output\.tmp_addon_eotf.obj" ^
     /Fe:"output\.tmp_WuWa_GlareBloom_EOTF.addon64" ^
     /link /DEBUG:NONE /BREPRO /IMPLIB:"output\.tmp_WuWa_GlareBloom_EOTF.lib" user32.lib
@@ -156,8 +156,8 @@ del /q "output\.tmp_addon_prefg.obj" "output\.tmp_FO32U2P_EOTF_PreFG.*" 2>nul
 echo [6/6] Compiling output\FO32U2P_EOTF_PreFG.addon64 ^(Experimental Standalone^)...
 cl.exe /nologo /LD /O2 /W4 /WX /EHsc /std:c++20 /utf-8 /MT /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX ^
     /DIMGUI_DISABLE_OBSOLETE_FUNCTIONS /DImTextureID=ImU64 ^
-    /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\fo32u2p_prefg_experimental" /I"shared" ^
-    "addons\fo32u2p_prefg_experimental\addon_main.cpp" ^
+    /I"%RESHADE_DIR%\include" /I"%IMGUI_DIR%" /I"addons\eotf_boost_standalone_experimental" /I"shared" ^
+    "addons\eotf_boost_standalone_experimental\addon_main.cpp" ^
     /Fo:"output\.tmp_addon_prefg.obj" ^
     /Fe:"output\.tmp_FO32U2P_EOTF_PreFG.addon64" ^
     /link /DEBUG:NONE /BREPRO /IMPLIB:"output\.tmp_FO32U2P_EOTF_PreFG.lib" d3d11.lib dxgi.lib user32.lib

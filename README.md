@@ -25,7 +25,7 @@ As a bonus, it also bundles **GlareBloom** (an eye-glare upgrade for *Wuthering 
 
 The main reason this add-on exists is **better FPS than running a normal ReShade `.fx` shader — especially with NVIDIA DLSS Frame Generation**:
 
-- **Why `.fx` Shaders Lose More FPS:** Normal ReShade `.fx` shaders run *after* Frame Generation, so your GPU repeats the brightness boost on **every generated frame (`2× / 3× / 4×`)**. This add-on runs **before** Frame Generation so the boost only runs **once per real frame**.
+- **Why `.fx` Shaders Lose More FPS:** Normal ReShade `.fx` shaders run *after* Frame Generation, so your GPU repeats the brightness boost on **every generated frame (`2× / 3× / 4× / 5× / 6×`)**. This add-on runs **before** Frame Generation so the boost only runs **once per real frame**.
 - **Measured GPU Savings (4K, RTX 5070 Ti offline test bench — shader pass time, not total game FPS):**
   - **With `3×` DLSS Frame Generation (main use case):**
     - **`~77%–80%` less GPU time** in default `Full` mode (**`4.4×–5.1×` faster** than `EOTF_Boost_FO32U2P_F06_v3.fx`).
@@ -38,7 +38,7 @@ The main reason this add-on exists is **better FPS than running a normal ReShade
 
 ## Tested Setup & Requirements
 
-- **Author's Setup:** **RTX 5070 Ti** + **Gigabyte AORUS FO32U2P (`F06`, 4K 240 Hz HDR10)** in ***Wuthering Waves* (4.0)** at **4K** with **DLSS Frame Generation `3×`**, **WuWa Enhancer**, and **RenoDX (Passthrough Mode)**. *(Exact versions and OSD settings are in the Technical Specs section below.)*
+- **Author's Setup:** **RTX 5070 Ti** + **Gigabyte AORUS FO32U2P (`F06`, 4K 240 Hz HDR10)** in ***Wuthering Waves* (4.0)** at **4K** with **NVIDIA DLSS Frame Generation `3×`**, **[WuWa Enhancer](https://github.com/ItsTheSewerRat/rats-enhancer)** (by `ItsTheSewerRat`), and **RenoDX (Passthrough Mode)**. *(Exact versions and OSD settings are in the Technical Specs section below.)*
 - **Community Compatibility Report (Untested by Author):** A user reported the **RTX 5090 `sm86` DLSS-to-XeSS frame interpolation plugin** runs alongside this add-on with no bugs found so far. Everything else outside the setup above is untested (`FO32U2P_EOTF_PreFG.addon64` is marked **Experimental**).
 - **Required ReShade Version:** **ReShade `6.8.0` only.** Do **not** upgrade to ReShade `6.9.0+` — upstream RenoDX requires `6.8.0`, and `6.9.0+` makes RenoDX's menu disappear.
 - **FO32U2P (`F06`) Only (Other Monitors):** Tuned and tested only for the **Gigabyte AORUS FO32U2P (`F06`)** on `HDR Peak 1000`. If you have a different OLED monitor, you'll need to **adjust the brightness curve/settings yourself or ask an AI to build one for your specific monitor** (see the Technical Specs section below for where the monitor profile lives).
@@ -55,6 +55,8 @@ Download **`High-Performance-EOTF-Boost-Suite_Release.zip`** from **Releases** (
 | **Standalone FO32U2P Brightness Boost Add-on (Experimental)** | `FO32U2P_EOTF_PreFG.addon64` | Next to ReShade in non-anti-cheat games *(untested outside WuWa + DLSS FG)* |
 | **Standard ReShade `.fx` Shader (No Add-ons)** | `EOTF_Boost_FO32U2P_F06_v3.fx` *(+ optional `GlareBloom.fx` for WuWa)* | `reshade-shaders\Shaders\` *(if using both, put `GlareBloom` **before** `EOTF_Boost`)* |
 | **WuWa Glare Only (No Brightness Boost — Original Project Scope)** | `WuWa_GlareBloom.addon64` | Next to `d3d12.dll` / `dxgi.dll` in `Client\Binaries\Win64\` |
+
+*(Note: `WuWa_GlareBloom_EOTF.addon64` keeps its original release filename so existing users upgrading don't accidentally end up with two conflicting add-on files.)*
 
 **Quick Install Tips:**
 1. Install **ReShade `6.8.0`** (with add-on support only if using `.addon64` files; keep the anti-cheat warning above in mind).
@@ -75,10 +77,10 @@ Download **`High-Performance-EOTF-Boost-Suite_Release.zip`** from **Releases** (
 
 ### 1. FO32U2P (F06) High-Performance EOTF Boost Suite (Primary Focus)
 - **`FO32U2P_EOTF_PreFG.addon64`** *(DX12 + DX11 — **Experimental** Standalone Pre-FG Add-on)*
-  - Standalone Pre-Frame-Gen FO32U2P `F06` EOTF Boost (`SM 6.0` DXIL + `SM 5.0` DXBC) without WuWa bloom or RenoDX sync, including a built-in **English / Simplified Chinese** UI toggle and **Toggle Brightness Boost Hotkey**. Untested outside Wuthering Waves + RenoDX + DLSS Frame Generation. See [addons/fo32u2p_prefg_experimental/README.md](addons/fo32u2p_prefg_experimental/README.md).
+  - Standalone Pre-Frame-Gen FO32U2P `F06` EOTF Boost (`SM 6.0` DXIL + `SM 5.0` DXBC) without WuWa bloom or RenoDX sync, including a built-in **English / Simplified Chinese** UI toggle and **Toggle Brightness Boost Hotkey**. Untested outside Wuthering Waves + RenoDX + DLSS Frame Generation. See [addons/eotf_boost_standalone_experimental/README.md](addons/eotf_boost_standalone_experimental/README.md).
 - **`WuWa_GlareBloom_EOTF.addon64`** *(DX12 — Unified Pre-FG FO32U2P EOTF Boost + WuWa GlareBloom)*
-  - Runs the full FO32U2P `F06` EOTF Boost (`Stage 3`) in **Automatic (Before Frame Gen)** *(default — boosts 3D + HUD + menus once per native frame before `2× / 3× / 4×` DLSS FG using 2 zero-copy in-place UAV passes after pruning UE4's mid-UI backdrop scratch copy, with automatic Standard fallback when FG is off)*, **`Before HUD (3D World Only - Fastest)`** *(fastest — 1 in-place pass per native frame; boosts the 3D scene while leaving the gameplay HUD unboosted in both HDR10 and scRGB, feeds an exact linear-decoded `2×2` `64×64` Post-UI HUD delta into the closed-loop ABL solver with proportional scene-cut guard, and automatically boosts full-screen 2D menus, pre-rendered videos, and UMG videos over 3D with framerate-independent hysteresis and Streamline `HUDLess` replay)*, or **Force Standard (After Frame Gen)** *(slowest fallback — runs after Frame Gen on every displayed frame)*, combined with WuWa GlareBloom (`Stages 1 & 2`) on one lock-free D3D12 command tracker.
-  - **Pre-FG Engine & Compute Hardening:** Shared `shared/fo32u2p_prefg_engine.hpp` state machine with UE4 post-EOF `COMMON -> RTV` reset immunity, Split-CL / 3-CL split / MFG partial-slot rollover & 1-handoff video MFG strobe immunity, active `M < N` ring-subset rollover, D3D12 multi-queue fence safety, same-state barrier elision, unified Pre-FG Glare -> EOTF ordering (`0.000 ms` copy), 2D `32×4` symmetric bilateral highlight contrast, tile/zero-black UAV skip, `18×18` groupshared HDR-CAS sharpening, smooth bifurcation-free `Overall Boost Strength (Master)` (`0.00–2.00`), live apples-to-apples GPU telemetry (`ms/call`, `ms/pres`, `%`), `Log 2s Pre-FG Diagnostics` with a zero-overhead **32-entry Retroactive Flight Recorder**, built-in **English / Simplified Chinese** UI switch, preset-save flush reconciliation, and **zero-flicker Deferred Clean-Frame ReShade Screenshots** across `Before HUD`, `Automatic`, `Force Standard`, `2× / 3× / 4×` DLSS Frame Generation, active `.fx` chains, `SaveBeforeShot`, and `SaveOverlayShot`.
+  - Source lives in [addons/eotf_boost_wuwa_unified/](addons/eotf_boost_wuwa_unified/README.md). Runs the full FO32U2P `F06` EOTF Boost (`Stage 3`) in **Automatic (Before Frame Gen)** *(default — boosts 3D + HUD + menus once per native frame before `2×–6×` NVIDIA DLSS Frame Gen using 2 zero-copy in-place UAV passes after pruning UE4's mid-UI backdrop scratch copy, with automatic Standard fallback when FG is off)*, **`Before HUD (3D World Only - Fastest)`** *(fastest — 1 in-place pass per native frame; boosts the 3D scene while leaving the gameplay HUD unboosted in both HDR10 and scRGB, feeds an exact linear-decoded `2×2` `64×64` Post-UI HUD delta into the closed-loop ABL solver with proportional scene-cut guard, and automatically boosts full-screen 2D menus, pre-rendered videos, and UMG videos over 3D with framerate-independent hysteresis and Streamline `HUDLess` replay)*, or **Force Standard (After Frame Gen)** *(slowest fallback — runs after Frame Gen on every displayed frame)*, combined with WuWa GlareBloom (`Stages 1 & 2`) on one lock-free D3D12 command tracker.
+  - **Pre-FG Engine & Compute Hardening:** Shared `shared/fo32u2p_prefg_engine.hpp` state machine with UE4 post-EOF `COMMON -> RTV` reset immunity, Split-CL / 3-CL split / MFG partial-slot rollover & 1-handoff video MFG strobe immunity, active `M < N` ring-subset rollover, D3D12 multi-queue fence safety, same-state barrier elision, unified Pre-FG Glare -> EOTF ordering (`0.000 ms` copy), 2D `32×4` symmetric bilateral highlight contrast, tile/zero-black UAV skip, `18×18` groupshared HDR-CAS sharpening, smooth bifurcation-free `Overall Boost Strength (Master)` (`0.00–2.00`), live apples-to-apples GPU telemetry (`ms/call`, `ms/pres`, `%`), `Log 2s Pre-FG Diagnostics` with a zero-overhead **32-entry Retroactive Flight Recorder**, built-in **English / Simplified Chinese** UI switch, preset-save flush reconciliation, and **zero-flicker Deferred Clean-Frame ReShade Screenshots** across `Before HUD`, `Automatic`, `Force Standard`, `2×–6×` NVIDIA DLSS Multi Frame Generation, active `.fx` chains, `SaveBeforeShot`, and `SaveOverlayShot`.
 - **`shaders/EOTF_Boost_FO32U2P_F06_v3.fx`** *(Standalone ReShade `.fx` Shader)*
   - **Single Monitor Profile Block:** 20-anchor (`3%–100%` APL) monotone PCHIP FO32U2P `F06` Peak 1000 curve and `1000`-nit defaults (sliders up to `4000` nits) consolidated at the top of `shared/fo32u2p_f06_eotf_core.hlsli` (plus matching defaults at the top of `shared/fo32u2p_eotf_runtime.hpp`) so other OLED owners can edit the table directly or have an AI generate one from measurements.
   - **Smooth Master Scaling & Critically-Damped Temporal APL Tracker:** Bounded `<= 1.0` physical closed-loop equilibrium with smooth linear boost scaling above `1.0` (no light-switch cliff or rapid pumping when `Master > 1.0`), wall-clock FPS-independent rolling histogram (`120` updates/sec default), and velocity-zeroing hard scene-cut reset across `45–240 FPS`.
@@ -135,8 +137,15 @@ Download **`High-Performance-EOTF-Boost-Suite_Release.zip`** from **Releases** (
 </details>
 
 <details>
-<summary><strong>Building from Source (Visual Studio + Windows SDK)</strong></summary>
+<summary><strong>Repository Layout & Building from Source (Visual Studio + Windows SDK)</strong></summary>
 
+### Repository Layout
+- `addons/eotf_boost_wuwa_unified/` — Main unified **FO32U2P EOTF Boost + WuWa GlareBloom** add-on source (builds `WuWa_GlareBloom_EOTF.addon64` and the optional `WuWa_GlareBloom.addon64` glare-only bonus).
+- `addons/eotf_boost_standalone_experimental/` — Standalone universal **FO32U2P EOTF Boost** add-on source (DX12 + DX11, builds `FO32U2P_EOTF_PreFG.addon64`).
+- `shared/` — Single-source FO32U2P EOTF HLSL/compute core, monitor profile table, Pre-FG engine, runtime, bilingual UI strings, and GlareBloom HLSL core.
+- `shaders/` — Generated zero-`#include` standalone ReShade `.fx` shaders (`EOTF_Boost_FO32U2P_F06_v3.fx`, `GlareBloom.fx`) and their templates in `shaders/src/`.
+
+### Building from Source
 Only **Visual Studio 2022 / Build Tools** (Desktop development with C++, x64 `cl.exe`) and the **Windows 10 or Windows 11 SDK** (`dxc.exe`, `dxil.dll`, `fxc.exe`) are required. No CMake or Python setup is needed.
 
 - Build all `.fx` shaders, signed SM6.0 DXIL / SM5.0 DXBC headers, and all 3 `.addon64` binaries (`third_party/` headers for ReShade `v6.8.0` and Dear ImGui `v1.92.5-docking` download automatically if absent):
@@ -160,5 +169,6 @@ Only **Visual Studio 2022 / Build Tools** (Desktop development with C++, x64 `cl
   - Upstream forks referenced: [mspeedo/QD-OLED-APL-FIXER](https://github.com/mspeedo/QD-OLED-APL-FIXER) & [shansolox/QD-OLED-APL-FIXER](https://github.com/shansolox/QD-OLED-APL-FIXER)
 - **Optical Calibration Data:** [RTINGS](https://www.rtings.com/) (Test Bench 2.1.2 Gigabyte AORUS FO32U2P `HDR Peak 1000` luminance measurements)
 - **RenoDX & WuWa PT/HDR Mod:** `shortfuse` ([clshortfuse/renodx](https://github.com/clshortfuse/renodx)), `wuwano` & `spiwar` (Wuthering Waves RenoDX add-on)
+- **WuWa Enhancer:** `ItsTheSewerRat` ([ItsTheSewerRat/rats-enhancer](https://github.com/ItsTheSewerRat/rats-enhancer))
 - **ReShade SDK & Dear ImGui:** `crosire` ([crosire/reshade](https://github.com/crosire/reshade)), Omar Cornut ([ocornut/imgui](https://github.com/ocornut/imgui))
 - **Authoring & Engineering:** Built with AI assistance via **Google Antigravity** under direction and live HDR testing by a non-programmer.

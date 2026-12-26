@@ -4,10 +4,10 @@
 #   - Splices shared\wuwa_glare_core.hlsli -> shaders\GlareBloom.fx
 #   - Splices shared\fo32u2p_f06_eotf_core.hlsli -> shaders\EOTF_Boost_FO32U2P_F06_v3.fx
 #   - Compiles signed SM6.0 DXIL & SM5.0 DXBC headers via Windows SDK dxc.exe / fxc.exe:
-#       1) addons\wuwa_glarebloom\bloom_combine_dxil.hpp (8 ps_6_0 variants)
-#       2) addons\wuwa_glarebloom\wuwa_glare_dxil.hpp    (5 cs_6_0 stages)
-#       3) addons\wuwa_glarebloom\fo32u2p_eotf_dxil.hpp  (9 cs_6_0 stages)
-#       4) addons\fo32u2p_prefg_experimental\generated_shaders.hpp (8 cs_6_0 DXIL + 7 cs_5_0 DXBC)
+#       1) addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (8 ps_6_0 variants)
+#       2) addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp    (5 cs_6_0 stages)
+#       3) addons\eotf_boost_wuwa_unified\fo32u2p_eotf_dxil.hpp  (9 cs_6_0 stages)
+#       4) addons\eotf_boost_standalone_experimental\generated_shaders.hpp (8 cs_6_0 DXIL + 7 cs_5_0 DXBC)
 #   - With -Check: verifies UTF-8 no BOM, pure LF, 0 #includes, and zero drift.
 # ============================================================================
 
@@ -20,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot   = $PSScriptRoot
 $SharedDir  = Join-Path $RepoRoot 'shared'
 $ShadersDir = Join-Path $RepoRoot 'shaders'
-$WuWaDir    = Join-Path $RepoRoot 'addons\wuwa_glarebloom'
-$ExpDir     = Join-Path $RepoRoot 'addons\fo32u2p_prefg_experimental'
+$WuWaDir    = Join-Path $RepoRoot 'addons\eotf_boost_wuwa_unified'
+$ExpDir     = Join-Path $RepoRoot 'addons\eotf_boost_standalone_experimental'
 
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
@@ -217,7 +217,7 @@ $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('wuwa_suite_dxil_' + [gui
 $null = [System.IO.Directory]::CreateDirectory($tmpDir)
 
 try {
-    # 2A. addons\wuwa_glarebloom\bloom_combine_dxil.hpp (8 ps_6_0 variants)
+    # 2A. addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp (8 ps_6_0 variants)
     $sbBloom = [System.Text.StringBuilder]::new(160000)
     $null = $sbBloom.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace wu_bloom_dxil {`n`n")
     $specs = @(
@@ -240,9 +240,9 @@ try {
     $null = $sbBloom.Append("static constexpr BlobView kVariantsShift1[4] = {`n    { kBloomCombineShift1_25, sizeof(kBloomCombineShift1_25) },`n    { kBloomCombineShift1_50, sizeof(kBloomCombineShift1_50) },`n    { kBloomCombineShift1_75, sizeof(kBloomCombineShift1_75) },`n    { kBloomCombineShift1_100, sizeof(kBloomCombineShift1_100) }`n};`n`n")
     $null = $sbBloom.Append("static constexpr BlobView kVariantsShift0[4] = {`n    { kBloomCombineShift0_25, sizeof(kBloomCombineShift0_25) },`n    { kBloomCombineShift0_50, sizeof(kBloomCombineShift0_50) },`n    { kBloomCombineShift0_75, sizeof(kBloomCombineShift0_75) },`n    { kBloomCombineShift0_100, sizeof(kBloomCombineShift0_100) }`n};`n`n")
     $null = $sbBloom.Append("} // namespace wu_bloom_dxil`n")
-    Sync-Or-CheckText (Join-Path $WuWaDir 'bloom_combine_dxil.hpp') $sbBloom.ToString() 'addons\wuwa_glarebloom\bloom_combine_dxil.hpp'
+    Sync-Or-CheckText (Join-Path $WuWaDir 'bloom_combine_dxil.hpp') $sbBloom.ToString() 'addons\eotf_boost_wuwa_unified\bloom_combine_dxil.hpp'
 
-    # 2B. addons\wuwa_glarebloom\wuwa_glare_dxil.hpp (5 cs_6_0 stages)
+    # 2B. addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp (5 cs_6_0 stages)
     $sbGlare = [System.Text.StringBuilder]::new(280000)
     $null = $sbGlare.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace wu_glare_dxil {`n`n")
     $glareStages = @(
@@ -270,7 +270,7 @@ try {
         $null = $sbGlare.Append("static constexpr ShaderBlob ${sym}Blob = { ${sym}_Dxil, sizeof(${sym}_Dxil) };`n")
     }
     $null = $sbGlare.Append("`n} // namespace wu_glare_dxil`n")
-    Sync-Or-CheckText (Join-Path $WuWaDir 'wuwa_glare_dxil.hpp') $sbGlare.ToString() 'addons\wuwa_glarebloom\wuwa_glare_dxil.hpp'
+    Sync-Or-CheckText (Join-Path $WuWaDir 'wuwa_glare_dxil.hpp') $sbGlare.ToString() 'addons\eotf_boost_wuwa_unified\wuwa_glare_dxil.hpp'
 
     # 2C. Shared EOTF compute source -> both WuWa (DXIL-only) and Experimental (DXIL + DXBC)
     $eotfMain = Join-Path $SharedDir 'fo32u2p_eotf_cs.hlsl'
@@ -325,7 +325,7 @@ try {
         $null = $sbEotfWuWa.Append("static constexpr ShaderBlob ${sym}Blob = { ${sym}_Dxil, sizeof(${sym}_Dxil) };`n")
     }
     $null = $sbEotfWuWa.Append("`n} // namespace fo32_eotf_dxil`n")
-    Sync-Or-CheckText (Join-Path $WuWaDir 'fo32u2p_eotf_dxil.hpp') $sbEotfWuWa.ToString() 'addons\wuwa_glarebloom\fo32u2p_eotf_dxil.hpp'
+    Sync-Or-CheckText (Join-Path $WuWaDir 'fo32u2p_eotf_dxil.hpp') $sbEotfWuWa.ToString() 'addons\eotf_boost_wuwa_unified\fo32u2p_eotf_dxil.hpp'
 
     $null = $sbEotfExp.Append("struct ShaderBlob { const uint8_t *dxil; size_t dxil_size; const uint8_t *dxbc; size_t dxbc_size; };`n")
     foreach ($st in $eotfStages) {
@@ -338,7 +338,7 @@ try {
         }
     }
     $null = $sbEotfExp.Append("`n} // namespace fo32_shaders`n")
-    Sync-Or-CheckText (Join-Path $ExpDir 'generated_shaders.hpp') $sbEotfExp.ToString() 'addons\fo32u2p_prefg_experimental\generated_shaders.hpp'
+    Sync-Or-CheckText (Join-Path $ExpDir 'generated_shaders.hpp') $sbEotfExp.ToString() 'addons\eotf_boost_standalone_experimental\generated_shaders.hpp'
 } finally {
     Remove-Item -Recurse -Force -Path $tmpDir -ErrorAction SilentlyContinue
 }
