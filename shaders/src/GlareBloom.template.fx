@@ -17,6 +17,9 @@
 #ifndef BUFFER_COLOR_SPACE
     #define BUFFER_COLOR_SPACE 1
 #endif
+#ifndef BUFFER_COLOR_BIT_DEPTH
+    #define BUFFER_COLOR_BIT_DEPTH 8
+#endif
 
 // ============================================================================
 // UI Uniforms (Plain-English Labels & Tooltips)
@@ -183,7 +186,7 @@ texture2D texBackBuffer : COLOR;
 sampler sBackBuffer
 {
     Texture = texBackBuffer;
-    MagFilter = LINEAR; MinFilter = LINEAR; MipFilter = LINEAR;
+    MagFilter = POINT; MinFilter = POINT; MipFilter = POINT;
     AddressU = CLAMP; AddressV = CLAMP;
 };
 
@@ -213,11 +216,29 @@ int ResolvedColorSpace()
 {
     int cs = 3; // SDR sRGB
     if (ColorSpaceMode != 0)
+    {
         cs = ColorSpaceMode; // 1 = HDR10 PQ, 2 = scRGB, 3 = SDR, 4 = RenoDX Pre-UI
-    else if (BUFFER_COLOR_SPACE == 3)
+    }
+    else
+    {
+#if BUFFER_COLOR_SPACE == 3
         cs = 1; // HDR10 PQ
-    else if (BUFFER_COLOR_SPACE == 2)
+#elif BUFFER_COLOR_SPACE == 2
         cs = 2; // scRGB
+#elif BUFFER_COLOR_SPACE == 0
+        // Some RenoDX + Frame Generation hooks report BUFFER_COLOR_SPACE == 0 (unknown)
+        // even on 10-bit PQ or 16-bit scRGB HDR swapchains; infer from backbuffer bit depth.
+    #if BUFFER_COLOR_BIT_DEPTH == 16
+        cs = 2; // scRGB
+    #elif BUFFER_COLOR_BIT_DEPTH == 10
+        cs = 1; // HDR10 PQ
+    #else
+        cs = 3; // SDR sRGB
+    #endif
+#else
+        cs = 3; // SDR sRGB
+#endif
+    }
     return cs;
 }
 
@@ -230,13 +251,26 @@ void VS_PostProcess(in uint id : SV_VertexID, out float4 position : SV_Position,
     position = float4(texcoord * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
-float SampleNeighborPeakFX(float2 sampleUV, int cs)
+float SampleNeighborQuadPeakFX(float2 basePx, float2 texel, int cs)
 {
-    bool vn = false;
-    float3 cn = WuWa_DecodeBloomSample(
-        tex2Dlod(sBackBuffer, float4(sampleUV, 0.0, 0.0)).rgb,
-        cs, PaperWhiteNits, UINits, PreUIGamma, vn);
-    return vn ? WuWa_PeakChannel(cn) : 0.0;
+    bool v0 = false;
+    bool v1 = false;
+    bool v2 = false;
+    bool v3 = false;
+    float3 c0 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(0.5, 0.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v0);
+    float3 c1 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(1.5, 0.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v1);
+    float3 c2 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(0.5, 1.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v2);
+    float3 c3 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(1.5, 1.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v3);
+    float3 linSum = float3(0.0, 0.0, 0.0);
+    float vCnt = 0.0;
+    if (v0) { linSum += c0; vCnt += 1.0; }
+    if (v1) { linSum += c1; vCnt += 1.0; }
+    if (v2) { linSum += c2; vCnt += 1.0; }
+    if (v3) { linSum += c3; vCnt += 1.0; }
+    float peakVal = 0.0;
+    if (vCnt > 0.0)
+        peakVal = WuWa_PeakChannel(linSum / vCnt);
+    return peakVal;
 }
 
 #define WUWA_JIMENEZ_DOWN(sSrc, uv, t) \
@@ -283,14 +317,17 @@ float4 PS_BloomExtract(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
         float2 texel = float2(1.0 / BUFFER_WIDTH, 1.0 / BUFFER_HEIGHT);
         float3 lumaW = WuWa_BloomLumaWeights(cs);
 
+        // Point-sample exact 2x2 source texels and decode BEFORE averaging so non-linear
+        // HDR10 PQ / SDR / Pre-UI contours match linear scRGB identically (including odd widths).
+        float2 basePx = floor(pos.xy) * 2.0;
         bool v0 = false;
         bool v1 = false;
         bool v2 = false;
         bool v3 = false;
-        float3 c0 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4(uv + texel * float2(-0.5, -0.5), 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v0);
-        float3 c1 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4(uv + texel * float2( 0.5, -0.5), 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v1);
-        float3 c2 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4(uv + texel * float2(-0.5,  0.5), 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v2);
-        float3 c3 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4(uv + texel * float2( 0.5,  0.5), 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v3);
+        float3 c0 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(0.5, 0.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v0);
+        float3 c1 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(1.5, 0.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v1);
+        float3 c2 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(0.5, 1.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v2);
+        float3 c3 = WuWa_DecodeBloomSample(tex2Dlod(sBackBuffer, float4((basePx + float2(1.5, 1.5)) * texel, 0.0, 0.0)).rgb, cs, PaperWhiteNits, UINits, PreUIGamma, v3);
 
         float3 nits = WuWa_KarisQuadAverage(c0, v0, c1, v1, c2, v2, c3, v3, lumaW, PaperWhiteNits);
         float sceneThresh = AutoScaleThreshold ? max(PaperWhiteNits * 0.85, 1.0) : max(ManualThresholdNits, 1.0);
@@ -303,17 +340,16 @@ float4 PS_BloomExtract(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
             float ffFloor = WuWa_FireflyFloorNits(ffStrength, sceneThresh, PaperWhiteNits);
             if (brCenter > ffFloor)
             {
-                float2 step2 = texel * 2.0;
                 float max1 = 0.0;
                 float max2 = 0.0;
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2(-1.0, -1.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2( 0.0, -1.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2( 1.0, -1.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2(-1.0,  0.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2( 1.0,  0.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2(-1.0,  1.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2( 0.0,  1.0), cs), max1, max2);
-                WuWa_AccumulateTop2(SampleNeighborPeakFX(uv + step2 * float2( 1.0,  1.0), cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2(-2.0, -2.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2( 0.0, -2.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2( 2.0, -2.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2(-2.0,  0.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2( 2.0,  0.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2(-2.0,  2.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2( 0.0,  2.0), texel, cs), max1, max2);
+                WuWa_AccumulateTop2(SampleNeighborQuadPeakFX(basePx + float2( 2.0,  2.0), texel, cs), max1, max2);
 
                 nits = WuWa_ApplyFireflySuppression(nits, max2, ffStrength, sceneThresh, PaperWhiteNits);
             }
@@ -322,7 +358,7 @@ float4 PS_BloomExtract(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
         if (ProtectUIFromBloom && cs != 4)
             thresh = WuWa_ApplyOuterHudThreshold(uv, thresh, SoftKnee, UINits);
 
-        outColor = float4(WuWa_ExtractSoftKneeBloom(nits, thresh, SoftKnee, PeakNits, lumaW), 1.0);
+        outColor = float4(WuWa_ExtractSoftKneeBloom(nits, thresh, SoftKnee, PeakNits, lumaW, cs), 1.0);
     }
     return outColor;
 }

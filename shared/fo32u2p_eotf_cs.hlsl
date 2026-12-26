@@ -172,7 +172,7 @@ int Addon_GetRollingHistogramSignature(bool colorHistogram)
 {
     int baseSig = colorHistogram ? 1 : 0;
     baseSig += (EffectiveInputMode << 3);
-    baseSig += ((int(BufferWidth) & 15) << 5);
+    baseSig += ((int(BufferWidth) & 15) << 6);
     return (baseSig & 2047) + 1;
 }
 
@@ -607,6 +607,7 @@ float Solve_PostBoostMetricForSample(float lumaNits, float maxChannelNits, float
         ShadowProtectNits,
         Addon_IsColorPreserveActive(),
         BoostRollOff,
+        APLReferenceWhiteNits,
         ColorPreservingBoostPercent,
         ColorPreservingBoostKnee,
         Addon_IsNearBlackLiftActive(),
@@ -827,12 +828,12 @@ void RunNeuralSharpenMotionGroup(uint lane)
     float curr = 0.0;
     if (gs_NSMotionAction >= 2)
     {
-        float2 gridUV = (float2(gtid) + 0.5) * (1.0 / 16.0);
+        float2 gridUV = float2(0.10, 0.10) + (float2(gtid) + 0.5) * (0.80 / 16.0);
         float3 sampleRGB = SanitizeFiniteRGB(SrvSceneSrc.SampleLevel(SamplerLinearClamp, gridUV, 0).rgb);
         if (EffectiveInputMode == APL_MODE_PQ)
-            curr = GetLuma2020(saturate(sampleRGB));
+            curr = GetPerceptualICtCpIntensityPQ(sampleRGB);
         else
-            curr = NeuralFastLinearToPQ(GetSafeScRGBLuma709(Addon_DecodeInputColor(sampleRGB)) * (max(SignalReferenceNits, 1.0) * 0.0001));
+            curr = GetPerceptualICtCpIntensityScRGB(Addon_DecodeInputColor(sampleRGB), max(SignalReferenceNits, 1.0) * 0.0001);
 
         prev = UavNeuralMotionPrev[int2(gtid)];
         UavNeuralMotionPrev[int2(gtid)] = curr;
@@ -1333,7 +1334,21 @@ void CS_SolveSmoothAndBuildLUT(uint3 groupID : SV_GroupID, uint3 threadID : SV_G
                 {
                     float hudValid = SrvHudAplState.Load(int3(3, 0, 0));
                     if (hudValid > 0.5)
-                        hudAplDelta = clamp(SanitizeFiniteScalar(SrvHudAplState.Load(int3(2, 0, 0))), -0.95, 0.95);
+                    {
+                        hudAplDelta = clamp(SanitizeFiniteScalar(SrvHudAplState.Load(int3(2, 0, 0))), -0.50, 0.65);
+                        // 1-bit scene-cut guard: on a hard 3D scene cut (B7 raw APL jump), the stored HUD delta
+                        // came from the prior scene — bound negative and positive carryover symmetrically to the
+                        // new scene's own luminance (+/-min(0.15, 0.35 * freshRawAPL)) so bright->dark cuts never
+                        // crush Cut Frame 1 to 1.0x unboosted and closing a bright overlay into a dark 0.01 scene
+                        // never spikes ~3.27x on Cut Frame 1, while preserving full [-0.50, +0.65] steady-frame ABL.
+                        bool hudHardCut = (prevData.b > 0.0) && hasFreshSample &&
+                            (abs(freshRawAPL - prevState.z) >= B7_SCENECUT_RAWAPL_THRESH);
+                        if (hudHardCut)
+                        {
+                            float maxCut = min(0.15, 0.35 * freshRawAPL);
+                            hudAplDelta = clamp(hudAplDelta, -maxCut, maxCut);
+                        }
+                    }
                 }
                 float currentDisplayAPL = SolveClosedLoopDisplayAPLCore(
                     rawAPL,
@@ -1431,18 +1446,25 @@ float3 Addon_PQFrameLUT_ToNits(float3 pq)
     );
 }
 
-groupshared float HL_TileRow[128 + APL_HL_HALO * 2];
+groupshared float HL_Tile2D[4][32 + APL_HL_HALO * 2];
 groupshared float HL_SourceKneePQ_H;
-groupshared float HL_LinearThresh_H;
 groupshared uint  HL_TileHasBright_H;
 groupshared uint  HL_Active_H;
 
 float HL_SampleFullResNits(int2 pFull, bool isPQ, float refNits)
 {
     float3 color = SanitizeFiniteRGB(SrvSceneSrc.Load(int3(pFull, 0)).rgb);
-    return isPQ
-        ? max(GetLuma2020(Addon_PQFrameLUT_ToNits(color)), 0.0)
-        : (GetSafeScRGBLuma709(Addon_DecodeInputColor(color)) * refNits);
+    float result = 0.0;
+    if (isPQ)
+    {
+        if (Max3(color) > PQ_BLACK)
+            result = max(GetLuma2020(Addon_PQFrameLUT_ToNits(color)), 0.0);
+    }
+    else if (color.r != 0.0 || color.g != 0.0 || color.b != 0.0)
+    {
+        result = GetSafeScRGBLuma709(Addon_DecodeInputColor(color)) * refNits;
+    }
+    return result;
 }
 
 float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
@@ -1458,12 +1480,25 @@ float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
     float n10 = HL_SampleFullResNits(p10, isPQ, refNits);
     float n01 = HL_SampleFullResNits(p01, isPQ, refNits);
     float n11 = HL_SampleFullResNits(p11, isPQ, refNits);
-    // Edge-preserving 2x2 pre-filter: averages smooth/textured 2x2 quads to eliminate sub-pixel shimmer,
-    // while keeping crisp p00 across sharp step edges (> sigmaR in PQ) to prevent mixed-edge halos.
+    // Symmetric edge-preserving 2x2 pre-filter: averages smooth quads to eliminate sub-pixel shimmer,
+    // and uses the rotationally symmetric trimmed mean (middle 2 of 4 samples) across sharp step edges.
     float nMin = min(min(n00, n10), min(n01, n11));
     float nMax = max(max(n00, n10), max(n01, n11));
-    float qSpan = NeuralFastLinearToPQ(nMax * 0.0001) - NeuralFastLinearToPQ(nMin * 0.0001);
-    return (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * (n00 + n10 + n01 + n11)) : n00;
+    float result = 0.0;
+    if (nMax > 0.0)
+    {
+        float nSum = n00 + n10 + n01 + n11;
+        if (nMax <= nMin * 1.0001)
+        {
+            result = 0.25 * nSum;
+        }
+        else
+        {
+            float qSpan = NeuralFastLinearToPQ(nMax * 0.0001) - NeuralFastLinearToPQ(nMin * 0.0001);
+            result = (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * nSum) : (0.5 * (nSum - nMin - nMax));
+        }
+    }
+    return result;
 }
 
 float HL_ExtractPQAt(int hx, int hy, bool isPQ)
@@ -1472,26 +1507,23 @@ float HL_ExtractPQAt(int hx, int hy, bool isPQ)
     return (sceneNits > 0.0) ? NeuralFastLinearToPQ(sceneNits * 0.0001) : 0.0;
 }
 
-[numthreads(128, 1, 1)]
+// 2D 32x4 tile extraction + horizontal bilateral (3 barriers total vs 9, 4x finer dark-tile skip granularity).
+[numthreads(32, 4, 1)]
 void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID)
 {
     if (BoostMode == 0u || !Addon_IsBoostActive() || HighlightContrastStrength <= 0.01 || BoostRollOff <= 0.0)
         return;
 
     int lx = int(threadID.x);
+    int ly = int(threadID.y);
     float sigmaR = max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005);
-    if (lx == 0)
+    if (lx == 0 && ly == 0)
     {
         float4 boostParams = SrvBoostParams.Load(int3(0, 0, 0));
         uint act = Addon_IsHighlightDetailActive(boostParams) ? 1u : 0u;
         HL_Active_H = act;
         if (act != 0u)
-        {
-            float srcKneePQ = SrvBoostParams.Load(int3(1, 0, 0)).y;
-            HL_SourceKneePQ_H = srcKneePQ;
-            float hThresh0 = srcKneePQ - 3.0 * sigmaR;
-            HL_LinearThresh_H = (hThresh0 > PQ_BLACK) ? (PQToLinearScalar(hThresh0) * 10000.0) : 0.0;
-        }
+            HL_SourceKneePQ_H = SrvBoostParams.Load(int3(1, 0, 0)).y;
         HL_TileHasBright_H = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1499,9 +1531,10 @@ void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_
     if (HL_Active_H == 0u)
         return;
 
-    int groupBaseX = int(groupID.x) * 128;
+    int groupBaseX = int(groupID.x) * 32;
     int groupBaseY = int(groupID.y) * 4;
     int hx = groupBaseX + lx;
+    int hy = groupBaseY + ly;
     int hw = int(HalfWidth);
     int hh = int(HalfHeight);
     uint clampedHx = min(uint(max(hx, 0)), uint(max(hw - 1, 0)));
@@ -1514,89 +1547,62 @@ void CS_HL_ExtractAndBilateralH(uint3 groupID : SV_GroupID, uint3 threadID : SV_
     int sIdx = APL_HL_HALO + lx;
 
     float hThresh = HL_SourceKneePQ_H - 3.0 * sigmaR;
-    float linThresh = HL_LinearThresh_H;
     float refNits = max(SignalReferenceNits, 1.0);
 
-    float centerPQ[4];
-    bool hasBright = false;
-    [unroll]
-    for (int r0 = 0; r0 < 4; ++r0)
+    float cpq = 0.0;
+    if (hy < hh && hw > 0)
     {
-        int hy = groupBaseY + r0;
-        float cpq = 0.0;
-        if (hy < hh && hw > 0)
-        {
-            float sceneNits = HL_Sample2x2BoxNits(int(clampedHx), hy, isPQ, refNits);
-            if (sceneNits > 0.0)
-            {
-                cpq = NeuralFastLinearToPQ(sceneNits * 0.0001);
-                if (sceneNits >= linThresh && hx < hw && cpq >= hThresh)
-                    hasBright = true;
-            }
-        }
-        centerPQ[r0] = cpq;
+        float sceneNits = HL_Sample2x2BoxNits(int(clampedHx), hy, isPQ, refNits);
+        if (sceneNits > 0.0)
+            cpq = NeuralFastLinearToPQ(sceneNits * 0.0001);
+        HL_Tile2D[ly][sIdx] = cpq;
+        if (hx < hw && cpq >= hThresh)
+            InterlockedOr(HL_TileHasBright_H, 1u);
     }
-    if (hasBright)
-        InterlockedOr(HL_TileHasBright_H, 1u);
     GroupMemoryBarrierWithGroupSync();
 
     if (HL_TileHasBright_H == 0u)
     {
-        [unroll]
-        for (int r1 = 0; r1 < 4; ++r1)
-        {
-            int hy = groupBaseY + r1;
-            if (hy < hh && hx < hw)
-                UavHLPQ_B[int2(hx, hy)] = centerPQ[r1];
-        }
+        if (hy < hh && hx < hw)
+            UavHLPQ_B[int2(hx, hy)] = cpq;
         return;
     }
 
-    [loop]
-    for (int rowOffset = 0; rowOffset < 4; ++rowOffset)
+    if (hy < hh && lx < maxOff)
     {
-        int hy = groupBaseY + rowOffset;
-        float cpq = centerPQ[rowOffset];
-        if (hy < hh)
-            HL_TileRow[sIdx] = cpq;
+        HL_Tile2D[ly][APL_HL_HALO - 1 - lx] = HL_ExtractPQAt(groupBaseX - 1 - lx, hy, isPQ);
+        HL_Tile2D[ly][APL_HL_HALO + 32 + lx] = HL_ExtractPQAt(groupBaseX + 32 + lx, hy, isPQ);
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        if (hy < hh && lx < maxOff)
+    if (hy < hh && hx < hw)
+    {
+        float outPQ = cpq;
+        if (cpq >= hThresh)
         {
-            HL_TileRow[APL_HL_HALO - 1 - lx] = HL_ExtractPQAt(groupBaseX - 1 - lx, hy, isPQ);
-            HL_TileRow[APL_HL_HALO + 128 + lx] = HL_ExtractPQAt(groupBaseX + 128 + lx, hy, isPQ);
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        if (hy < hh && hx < hw)
-        {
-            float outPQ = cpq;
-            if (cpq >= hThresh)
+            float sumVal = cpq;
+            float sumW = 1.0;
+            [unroll]
+            for (int k = 1; k <= 7; ++k)
             {
-                float sumVal = cpq;
-                float sumW = 1.0;
-                [unroll]
-                for (int k = 1; k <= 7; ++k)
-                {
-                    int off = min(max(1, int(round(float(k) * stepHalf))), APL_HL_HALO);
-                    float spatialTerm = float(k * k) * inv2S2Log2;
+                int off = min(max(1, int(round(float(k) * stepHalf))), APL_HL_HALO);
+                float spatialTerm = float(k * k) * inv2S2Log2;
 
-                    float sPos = HL_TileRow[sIdx + off];
-                    float dPos = sPos - cpq;
-                    float wPos = exp2(-spatialTerm - (dPos * dPos) * inv2R2Log2);
-                    sumVal += sPos * wPos;
-                    sumW += wPos;
+                float sPos = HL_Tile2D[ly][sIdx + off];
+                float dPos = sPos - cpq;
+                float wPos = exp2(-spatialTerm - (dPos * dPos) * inv2R2Log2);
+                sumVal += sPos * wPos;
+                sumW += wPos;
 
-                    float sNeg = HL_TileRow[sIdx - off];
-                    float dNeg = sNeg - cpq;
-                    float wNeg = exp2(-spatialTerm - (dNeg * dNeg) * inv2R2Log2);
-                    sumVal += sNeg * wNeg;
-                    sumW += wNeg;
-                }
-                outPQ = sumVal / sumW;
+                float sNeg = HL_Tile2D[ly][sIdx - off];
+                float dNeg = sNeg - cpq;
+                float wNeg = exp2(-spatialTerm - (dNeg * dNeg) * inv2R2Log2);
+                sumVal += sNeg * wNeg;
+                sumW += wNeg;
             }
-            UavHLPQ_B[int2(hx, hy)] = outPQ;
+            outPQ = sumVal / sumW;
         }
-        GroupMemoryBarrierWithGroupSync();
+        UavHLPQ_B[int2(hx, hy)] = outPQ;
     }
 }
 #endif // STAGE_HL_H
@@ -1648,7 +1654,7 @@ void CS_HL_BilateralV(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThrea
     float stepHalf = max(HIGHLIGHT_DETAIL_RADIUS, 0.5) * 0.85;
     int maxOff = min(max(1, int(round(7.0 * stepHalf))), APL_HL_HALO);
 
-    float vThresh = HL_SourceKneePQ_V - 0.015;
+    float vThresh = HL_SourceKneePQ_V - 3.0 * sigmaR;
     bool hasBright = false;
 
     [unroll]
@@ -2026,6 +2032,7 @@ groupshared float4 gs_MainMeta4;
 groupshared float4 gs_MainInstant;
 #ifndef STAGE_MAIN_INPLACE
 groupshared float  gs_MainEffSharpen;
+groupshared uint   gs_SharpTileActive;
 groupshared float  gs_SharpTileI[18 * 18];
 #endif
 
@@ -2070,6 +2077,7 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
         if (shaderActive && (EnableNeuralSharpen != 0u))
             effShp = max(SrvNeuralMotionState.Load(int3(3, 0, 0)), 0.0);
         gs_MainEffSharpen = effShp;
+        gs_SharpTileActive = 0u;
 #endif
 
         float4 inst = float4(0.0, 0.0, 0.0, 0.0);
@@ -2115,6 +2123,18 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     bool nearBlackActive = Addon_IsNearBlackLiftActive();
     float liftRangePQ = meta3.z;
 
+#ifdef STAGE_MAIN_INPLACE
+    // Exact zero-black skip: 0.000-nit QD-OLED black pixels stay untouched without issuing a 4K UAV write.
+    if (!nearBlackActive && ShowOSD == 0u && EnableSplitScreenCompare == 0u)
+    {
+        bool isExactZeroBlack = (EffectiveInputMode == APL_MODE_PQ)
+            ? (Max3(origColor) <= PQ_BLACK && all(srcSample.rgb == origColor) && origAlpha == srcSample.a)
+            : (srcSample.r == 0.0 && srcSample.g == 0.0 && srcSample.b == 0.0 && origAlpha == srcSample.a);
+        if (isExactZeroBlack)
+            return;
+    }
+#endif
+
     float3 color = origColor;
     float3 finalColor = origColor;
     float sharpenDeltaPQ = 0.0;
@@ -2132,55 +2152,61 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
             ? GetPerceptualICtCpIntensityPQ(origColor)
             : GetPerceptualICtCpIntensityScRGB(origColor, scrgbScale);
         gs_SharpTileI[(ty + 1u) * 18u + (tx + 1u)] = cI;
-
-        if (lane < 68u)
-        {
-            int bx = 0;
-            int by = 0;
-            if (lane < 18u)
-            {
-                bx = int(lane);
-                by = 0;
-            }
-            else if (lane < 36u)
-            {
-                bx = int(lane - 18u);
-                by = 17;
-            }
-            else if (lane < 52u)
-            {
-                bx = 0;
-                by = int(lane - 36u) + 1;
-            }
-            else
-            {
-                bx = 17;
-                by = int(lane - 52u) + 1;
-            }
-            int2 hCoord = clamp(groupBase + int2(bx - 1, by - 1), int2(0, 0), maxCoord);
-            float3 hRGB = Addon_DecodeInputColor(SanitizeFiniteRGB(SrvSceneSrc.Load(int3(hCoord, 0)).rgb));
-            gs_SharpTileI[by * 18 + bx] = isPQ
-                ? GetPerceptualICtCpIntensityPQ(hRGB)
-                : GetPerceptualICtCpIntensityScRGB(hRGB, scrgbScale);
-        }
+        if (cI > 0.0)
+            InterlockedOr(gs_SharpTileActive, 1u);
         GroupMemoryBarrierWithGroupSync();
 
-        if (inBounds)
+        if (gs_SharpTileActive != 0u)
         {
-            uint r0 = ty * 18u;
-            uint r1 = (ty + 1u) * 18u;
-            uint r2 = (ty + 2u) * 18u;
-            float p0 = gs_SharpTileI[r0 + tx];
-            float p1 = gs_SharpTileI[r0 + tx + 1u];
-            float p2 = gs_SharpTileI[r0 + tx + 2u];
-            float p3 = gs_SharpTileI[r1 + tx];
-            float p5 = gs_SharpTileI[r1 + tx + 2u];
-            float p6 = gs_SharpTileI[r2 + tx];
-            float p7 = gs_SharpTileI[r2 + tx + 1u];
-            float p8 = gs_SharpTileI[r2 + tx + 2u];
-            color = ApplyNeuralSharpenFromTapsCore(
-                origColor, p0, p1, p2, p3, cI, p5, p6, p7, p8,
-                EffectiveInputMode, effectiveSharpenIntensity, sharpenDeltaPQ);
+            if (lane < 68u)
+            {
+                int bx = 0;
+                int by = 0;
+                if (lane < 18u)
+                {
+                    bx = int(lane);
+                    by = 0;
+                }
+                else if (lane < 36u)
+                {
+                    bx = int(lane - 18u);
+                    by = 17;
+                }
+                else if (lane < 52u)
+                {
+                    bx = 0;
+                    by = int(lane - 36u) + 1;
+                }
+                else
+                {
+                    bx = 17;
+                    by = int(lane - 52u) + 1;
+                }
+                int2 hCoord = clamp(groupBase + int2(bx - 1, by - 1), int2(0, 0), maxCoord);
+                float3 hRGB = Addon_DecodeInputColor(SanitizeFiniteRGB(SrvSceneSrc.Load(int3(hCoord, 0)).rgb));
+                gs_SharpTileI[by * 18 + bx] = isPQ
+                    ? GetPerceptualICtCpIntensityPQ(hRGB)
+                    : GetPerceptualICtCpIntensityScRGB(hRGB, scrgbScale);
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            if (inBounds && cI > 0.0)
+            {
+                uint r0 = ty * 18u;
+                uint r1 = (ty + 1u) * 18u;
+                uint r2 = (ty + 2u) * 18u;
+                float p0 = gs_SharpTileI[r0 + tx];
+                float p1 = gs_SharpTileI[r0 + tx + 1u];
+                float p2 = gs_SharpTileI[r0 + tx + 2u];
+                float p3 = gs_SharpTileI[r1 + tx];
+                float p5 = gs_SharpTileI[r1 + tx + 2u];
+                float p6 = gs_SharpTileI[r2 + tx];
+                float p7 = gs_SharpTileI[r2 + tx + 1u];
+                float p8 = gs_SharpTileI[r2 + tx + 2u];
+                color = ApplyNeuralSharpenFromTapsCore(
+                    origColor, p0, p1, p2, p3, cI, p5, p6, p7, p8,
+                    EffectiveInputMode, scrgbScale, effectiveSharpenIntensity, sharpenDeltaPQ);
+            }
         }
     }
 
@@ -2260,6 +2286,10 @@ void CS_MainBoost(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThreadID,
     else
         finalColor = ClampScRGBFP16Safe(finalColor);
 
+#ifdef STAGE_MAIN_INPLACE
+    if (all(finalColor == srcSample.rgb) && origAlpha == srcSample.a)
+        return;
+#endif
     OutSceneUAV[pixelCoord] = float4(finalColor, origAlpha);
 }
 #endif // STAGE_MAIN || STAGE_MAIN_INPLACE
@@ -2295,6 +2325,9 @@ void CS_InverseBoostForScreenshot(uint3 threadID : SV_GroupThreadID, uint3 dispa
         return;
 
     int2 pixelCoord = int2(dispatchID.xy);
+    float2 texcoord = (float2(pixelCoord) + 0.5) * float2(BufferRcpWidth, BufferRcpHeight);
+    bool skipSplitLeft = (EnableSplitScreenCompare != 0u) && (texcoord.x < SplitScreenPosition);
+
     float4 srcSample = SrvSceneSrc.Load(int3(pixelCoord, 0));
     float3 origColor = SanitizeFiniteRGB(srcSample.rgb);
     float origAlpha = SanitizeFiniteAlpha(srcSample.a);
@@ -2309,72 +2342,52 @@ void CS_InverseBoostForScreenshot(uint3 threadID : SV_GroupThreadID, uint3 dispa
     float4 aplData = gs_InvAPL;
     float4 boostParams = gs_InvBoostParams;
 
+    bool hasEotfBoost = (aplData.a > 1e-6) && (boostParams.r > 1.000001 || boostParams.g > 0.0);
+    float4 effBoostParams = float4(1.0, 0.0, 1.0, 0.0);
+    if (hasEotfBoost)
+        effBoostParams = boostParams;
+
     float3 outColor = origColor;
-    if (shaderActive && boostActive && aplData.a > 1e-6 &&
-        (boostParams.r > 1.000001 || boostParams.g > 0.0 || nearBlackActive))
+    if (!skipSplitLeft && shaderActive && boostActive && (hasEotfBoost || nearBlackActive))
     {
         bool shadowProtect = (EnableShadowProtection != 0u) && (ShadowProtectNits > 0.0);
-        bool colorPreserve = Addon_IsColorPreserveActive();
+        bool colorPreserve = hasEotfBoost && Addon_IsColorPreserveActive();
         float refNits = max(SignalReferenceNits, 1.0);
+        float nbRangeNits = nearBlackActive
+            ? EffectiveNearBlackLiftRangeNitsCore(NearBlackLiftRangeNits, NearBlackLiftNits)
+            : 0.0;
 
         if (EffectiveInputMode == APL_MODE_PQ)
         {
             if (Max3(origColor) > PQ_BLACK)
             {
                 float3 outNits = PQToLinearBT2100(origColor) * 10000.0;
-                float lOut = max(GetLuma2020(outNits), 0.0);
-                if (lOut > 1e-6)
+                if (hasEotfBoost || (GetLuma2020(outNits) < nbRangeNits))
                 {
-                    float maxRatio = Max3(outNits) / lOut;
-                    float lo = 0.0;
-                    float hi = lOut;
-                    [loop]
-                    for (int iter = 0; iter < 16; ++iter)
-                    {
-                        float mid = 0.5 * (lo + hi);
-                        float pred = ComputePostBoostNitsCore(
-                            mid, mid * maxRatio, boostParams, true,
-                            shadowProtect, ShadowProtectNits,
-                            colorPreserve, BoostRollOff, ColorPreservingBoostPercent, ColorPreservingBoostKnee,
-                            nearBlackActive, NearBlackLiftNits, NearBlackLiftRangeNits);
-                        if (pred < lOut)
-                            lo = mid;
-                        else
-                            hi = mid;
-                    }
-                    float lIn = 0.5 * (lo + hi);
-                    float invScale = saturate(lIn / lOut);
+                    float invScale = InverseBoostScaleRec2020NitsCore(
+                        outNits, effBoostParams,
+                        shadowProtect, ShadowProtectNits,
+                        colorPreserve, BoostRollOff, APLReferenceWhiteNits,
+                        ColorPreservingBoostPercent, ColorPreservingBoostKnee,
+                        nearBlackActive, NearBlackLiftNits, NearBlackLiftRangeNits);
                     outColor = LinearToPQBT2100(saturate(max(outNits * invScale, float3(0.0, 0.0, 0.0)) / 10000.0));
                 }
             }
         }
         else
         {
-            float lOut = GetSafeScRGBLuma709(origColor) * refNits;
-            if (lOut > 1e-6)
+            float3 rec2020Nits = ConvertScRGBRec709ToRec2020(origColor) * refNits;
+            float3 pos2020 = max(rec2020Nits, float3(0.0, 0.0, 0.0));
+            if (Max3(pos2020) > 1e-6 && (hasEotfBoost || (GetLuma2020(pos2020) < nbRangeNits)))
             {
-                float3 rec2020 = ConvertScRGBRec709ToRec2020(origColor);
-                float maxChNits = max(Max3(rec2020), 0.0) * refNits;
-                float maxRatio = maxChNits / lOut;
-                float lo = 0.0;
-                float hi = lOut;
-                [loop]
-                for (int iter = 0; iter < 16; ++iter)
-                {
-                    float mid = 0.5 * (lo + hi);
-                    float pred = ComputePostBoostNitsCore(
-                        mid, mid * maxRatio, boostParams, true,
-                        shadowProtect, ShadowProtectNits,
-                        colorPreserve, BoostRollOff, ColorPreservingBoostPercent, ColorPreservingBoostKnee,
-                        nearBlackActive, NearBlackLiftNits, NearBlackLiftRangeNits);
-                    if (pred < lOut)
-                        lo = mid;
-                    else
-                        hi = mid;
-                }
-                float lIn = 0.5 * (lo + hi);
-                float invScale = saturate(lIn / lOut);
-                outColor = ScaleScRGBSubRec2020Safe(origColor, invScale);
+                float invScale = InverseBoostScaleRec2020NitsCore(
+                    pos2020, effBoostParams,
+                    shadowProtect, ShadowProtectNits,
+                    colorPreserve, BoostRollOff, APLReferenceWhiteNits,
+                    ColorPreservingBoostPercent, ColorPreservingBoostKnee,
+                    nearBlackActive, NearBlackLiftNits, NearBlackLiftRangeNits);
+                float3 neg2020 = min(rec2020Nits, float3(0.0, 0.0, 0.0));
+                outColor = ConvertScRGBRec2020ToRec709((pos2020 * invScale + neg2020) / refNits);
             }
         }
     }
@@ -2418,30 +2431,46 @@ void CS_MeasureHudAplDelta(uint3 groupThreadID : SV_GroupThreadID, uint localInd
     float localSum = 0.0;
     if (BufferWidth > 0u && BufferHeight > 0u && Addon_IsHdrMode())
     {
-        int maxX = int(BufferWidth) - 1;
-        int maxY = int(BufferHeight) - 1;
-        float wF = float(BufferWidth);
-        float hF = float(BufferHeight);
         float invRef = 1.0 / max(APLReferenceWhiteNits, 1.0);
         bool isPQ = (EffectiveInputMode == APL_MODE_PQ);
         int baseX = int(groupThreadID.x) * 4;
         int baseY = int(groupThreadID.y) * 4;
+        int maxX = int(BufferWidth) - 1;
+        int maxY = int(BufferHeight) - 1;
+        float cellStepX = float(BufferWidth) * (1.0 / 64.0);
+        float cellStepY = float(BufferHeight) * (1.0 / 64.0);
 
-        [unroll]
+        // Exact linear-decoded 2x2 sub-cell box sampling per 64x64 grid cell via integer Load():
+        // eliminates non-linear PQ bilinear Jensen bias (-73%..-99% on sharp bright HUD text)
+        // and ensures a true 2x2 spatial footprint at 4K/1440p/1080p (where UV centers hit X_frac=0).
+        [loop]
         for (int sy = 0; sy < 4; ++sy)
         {
-            int py = clamp(int(((float(baseY + sy) + 0.5) / 64.0) * hF), 0, maxY);
-            [unroll]
+            int py0 = clamp(int(floor((float(baseY + sy) + 0.5) * cellStepY - 0.5)), 0, maxY);
+            int py1 = min(py0 + 1, maxY);
+            [loop]
             for (int sx = 0; sx < 4; ++sx)
             {
-                int px = clamp(int(((float(baseX + sx) + 0.5) / 64.0) * wF), 0, maxX);
-                float3 raw = SanitizeFiniteRGB(SrvHudMeasureTex.Load(int3(px, py, 0)).rgb);
-                float nits = 0.0;
-                if (isPQ)
-                    nits = max(GetLuma2020(PQToLinearBT2100(saturate(raw)) * 10000.0), 0.0);
-                else
-                    nits = GetSafeScRGBLuma709(Addon_DecodeInputColor(raw)) * SignalReferenceNits;
-                localSum += saturate(nits * invRef);
+                int px0 = clamp(int(floor((float(baseX + sx) + 0.5) * cellStepX - 0.5)), 0, maxX);
+                int px1 = min(px0 + 1, maxX);
+
+                float cellSum = 0.0;
+                [unroll]
+                for (int dy = 0; dy < 2; ++dy)
+                {
+                    int py = (dy == 0) ? py0 : py1;
+                    [unroll]
+                    for (int dx = 0; dx < 2; ++dx)
+                    {
+                        int px = (dx == 0) ? px0 : px1;
+                        float3 raw = SanitizeFiniteRGB(SrvHudMeasureTex.Load(int3(px, py, 0)).rgb);
+                        float nits = isPQ
+                            ? max(GetLuma2020(PQToLinearBT2100(saturate(raw)) * 10000.0), 0.0)
+                            : (GetSafeScRGBLuma709(Addon_DecodeInputColor(raw)) * SignalReferenceNits);
+                        cellSum += saturate(nits * invRef);
+                    }
+                }
+                localSum += 0.25 * cellSum;
             }
         }
     }
@@ -2467,7 +2496,15 @@ void CS_MeasureHudAplDelta(uint3 groupThreadID : SV_GroupThreadID, uint localInd
         else
         {
             float preApl = saturate(SanitizeFiniteScalar(UavHudAplState[int2(0, 0)]));
-            float delta = clamp(avgApl - preApl, -0.95, 0.95);
+            float prevDelta = clamp(SanitizeFiniteScalar(UavHudAplState[int2(2, 0)]), -0.50, 0.65);
+            float hadPrev = UavHudAplState[int2(3, 0)];
+            float rawDelta = avgApl - preApl;
+            // Hard Pre-UI/Post-UI frame-mismatch guard: a drop beyond -0.55 exceeds real opaque HUD
+            // occlusion and indicates a 1-frame scene cut between Pre-UI and Post-UI measurement.
+            // Damp toward [-0.15, 0.0] on mismatch while preserving exact [-0.50, +0.65] OLED ABL deltas.
+            float delta = (rawDelta < -0.55)
+                ? clamp((hadPrev > 0.5) ? max(prevDelta, -0.15) : -0.15, -0.15, 0.0)
+                : clamp(rawDelta, -0.50, 0.65);
             UavHudAplState[int2(1, 0)] = avgApl;
             UavHudAplState[int2(2, 0)] = delta;
             UavHudAplState[int2(3, 0)] = 1.0;

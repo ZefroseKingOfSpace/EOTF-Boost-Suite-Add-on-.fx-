@@ -7,7 +7,7 @@
 #       1) addons\wuwa_glarebloom\bloom_combine_dxil.hpp (8 ps_6_0 variants)
 #       2) addons\wuwa_glarebloom\wuwa_glare_dxil.hpp    (5 cs_6_0 stages)
 #       3) addons\wuwa_glarebloom\fo32u2p_eotf_dxil.hpp  (9 cs_6_0 stages)
-#       4) addons\fo32u2p_prefg_experimental\generated_shaders.hpp (9 cs_6_0 DXIL + 8 cs_5_0 DXBC)
+#       4) addons\fo32u2p_prefg_experimental\generated_shaders.hpp (8 cs_6_0 DXIL + 7 cs_5_0 DXBC)
 #   - With -Check: verifies UTF-8 no BOM, pure LF, 0 #includes, and zero drift.
 # ============================================================================
 
@@ -46,7 +46,14 @@ function Write-AtomicUtf8LF([string]$Path, [string]$Content) {
     }
     $tmp = $Path + '.tmp.' + [guid]::NewGuid().ToString('N')
     try {
-        [System.IO.File]::WriteAllText($tmp, $norm, $Utf8NoBom)
+        $bytes = $Utf8NoBom.GetBytes($norm)
+        $fs = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+        } finally {
+            $fs.Dispose()
+        }
         Move-Item -Force -Path $tmp -Destination $Path
     } finally {
         if (Test-Path $tmp) {
@@ -75,8 +82,14 @@ function Find-WindowsSdkTools {
 }
 
 function Invoke-DxcSigned([string]$DxcPath, [string[]]$DxcArgs, [string]$OutFile, [string]$Label) {
-    $log = (& $DxcPath @DxcArgs 2>&1 | Out-String)
-    $code = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $log = (& $DxcPath @DxcArgs 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($code -ne 0 -or -not (Test-Path $OutFile)) {
         throw "dxc.exe failed for $Label (exit code $code): $log"
     }
@@ -95,8 +108,14 @@ function Invoke-DxcSigned([string]$DxcPath, [string[]]$DxcArgs, [string]$OutFile
 }
 
 function Invoke-Fxc([string]$FxcPath, [string[]]$FxcArgs, [string]$OutFile, [string]$Label) {
-    $log = (& $FxcPath @FxcArgs 2>&1 | Out-String)
-    $code = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $log = (& $FxcPath @FxcArgs 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($code -ne 0 -or -not (Test-Path $OutFile)) {
         throw "fxc.exe failed for $Label (exit code $code): $log"
     }
@@ -256,15 +275,15 @@ try {
     # 2C. Shared EOTF compute source -> both WuWa (DXIL-only) and Experimental (DXIL + DXBC)
     $eotfMain = Join-Path $SharedDir 'fo32u2p_eotf_cs.hlsl'
     $eotfStages = @(
-        @('STAGE_SETUP',        'CS_SetupAndClear',             'kSetup',       $true),
-        @('STAGE_BUILD',        'CS_BuildRowHistogram',         'kBuild',       $true),
-        @('STAGE_SOLVE',        'CS_SolveSmoothAndBuildLUT',    'kSolve',       $true),
-        @('STAGE_HL_H',         'CS_HL_ExtractAndBilateralH',   'kHlH',         $true),
-        @('STAGE_HL_V',         'CS_HL_BilateralV',             'kHlV',         $true),
-        @('STAGE_MAIN',         'CS_MainBoost',                 'kMain',        $true),
-        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',          'kMainInPlace', $false),
-        @('STAGE_INV_SHOT',     'CS_InverseBoostForScreenshot', 'kInvShot',     $true),
-        @('STAGE_HUD_APL',      'CS_MeasureHudAplDelta',        'kHudApl',      $true)
+        @('STAGE_SETUP',        'CS_SetupAndClear',             'kSetup',       $true,  $true),
+        @('STAGE_BUILD',        'CS_BuildRowHistogram',         'kBuild',       $true,  $true),
+        @('STAGE_SOLVE',        'CS_SolveSmoothAndBuildLUT',    'kSolve',       $true,  $true),
+        @('STAGE_HL_H',         'CS_HL_ExtractAndBilateralH',   'kHlH',         $true,  $true),
+        @('STAGE_HL_V',         'CS_HL_BilateralV',             'kHlV',         $true,  $true),
+        @('STAGE_MAIN',         'CS_MainBoost',                 'kMain',        $true,  $true),
+        @('STAGE_MAIN_INPLACE', 'CS_MainBoostInPlace',          'kMainInPlace', $false, $true),
+        @('STAGE_INV_SHOT',     'CS_InverseBoostForScreenshot', 'kInvShot',     $true,  $true),
+        @('STAGE_HUD_APL',      'CS_MeasureHudAplDelta',        'kHudApl',      $false, $false)
     )
 
     $sbEotfWuWa = [System.Text.StringBuilder]::new(1200000)
@@ -274,7 +293,7 @@ try {
     $null = $sbEotfExp.Append("#pragma once`n#include <cstddef>`n#include <cstdint>`n`nnamespace fo32_shaders {`n`n")
 
     foreach ($st in $eotfStages) {
-        $macro = $st[0]; $entry = $st[1]; $sym = $st[2]; $withFxc = $st[3]
+        $macro = $st[0]; $entry = $st[1]; $sym = $st[2]; $withFxc = $st[3]; $inExp = $st[4]
         $outDxil = Join-Path $tmpDir ('eotf_' + $sym + '.dxil')
         $outDxbc = Join-Path $tmpDir ('eotf_' + $sym + '.cso')
 
@@ -286,9 +305,11 @@ try {
         ) $outDxil ($entry + ' (SM6.0)')
 
         Append-ByteArray $sbEotfWuWa ($sym + '_Dxil') $dxilBytes
-        Append-ByteArray $sbEotfExp  ($sym + '_Dxil') $dxilBytes
+        if ($inExp) {
+            Append-ByteArray $sbEotfExp  ($sym + '_Dxil') $dxilBytes
+        }
 
-        if ($withFxc) {
+        if ($inExp -and $withFxc) {
             $dxbcBytes = Invoke-Fxc $fxc @(
                 '/nologo', '/O3', '/WX', '/Qstrip_reflect', '/Qstrip_debug', '/Qstrip_priv',
                 '/T', 'cs_5_0', '/E', $entry, '/I', $SharedDir, ('/D' + $macro + '=1'),
@@ -308,7 +329,8 @@ try {
 
     $null = $sbEotfExp.Append("struct ShaderBlob { const uint8_t *dxil; size_t dxil_size; const uint8_t *dxbc; size_t dxbc_size; };`n")
     foreach ($st in $eotfStages) {
-        $sym = $st[2]; $withFxc = $st[3]
+        $sym = $st[2]; $withFxc = $st[3]; $inExp = $st[4]
+        if (-not $inExp) { continue }
         if ($withFxc) {
             $null = $sbEotfExp.Append("static constexpr ShaderBlob ${sym}Blob = { ${sym}_Dxil, sizeof(${sym}_Dxil), ${sym}_Dxbc, sizeof(${sym}_Dxbc) };`n")
         } else {

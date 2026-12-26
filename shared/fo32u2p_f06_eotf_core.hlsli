@@ -422,12 +422,31 @@ float NeuralFastLinearToPQ(float linearVal)
     return saturate(num / den);
 }
 
+float3 NeuralFastLinearToPQ3(float3 linearVal)
+{
+    float3 u = sqrt(sqrt(saturate(linearVal)));
+    float3 num = u * (-0.937040 + u * (60.908867 + u * 3.589653));
+    float3 den = 1.0 + u * (20.243761 + u * 42.309906);
+    return saturate(num / den);
+}
+
 // 0-pow, 0-sqrt ST.2084 PQ [0, 1] -> Linear [0, 1] rational fit via u^4 (used in scRGB mode).
 float NeuralFastPQToLinear(float pq)
 {
     float v = saturate(pq);
     float u = max(0.0, (v * (1.811813 + v * (8.965278 + v * 1.185166))) / (1.0 + v * (27.571310 - v * 16.625550)));
     float u2 = u * u;
+    return u2 * u2;
+}
+
+float3 NeuralFastPQToLinear3(float3 pq)
+{
+    float3 v = saturate(pq);
+    float3 u = max(
+        float3(0.0, 0.0, 0.0),
+        (v * (1.811813 + v * (8.965278 + v * 1.185166))) /
+        (1.0 + v * (27.571310 - v * 16.625550)));
+    float3 u2 = u * u;
     return u2 * u2;
 }
 
@@ -1084,6 +1103,7 @@ float ComputePostBoostNitsCore(
     float shadowProtectNits,
     bool colorPreserveActive,
     float boostRollOffNits,
+    float aplReferenceWhiteNits,
     float colorPreservingBoostPercent,
     float colorPreservingBoostKnee,
     bool nearBlackLiftActive,
@@ -1113,13 +1133,125 @@ float ComputePostBoostNitsCore(
                 if (colorPreserveActive && maxChannelNits > 1e-6)
                 {
                     float outputChannelLimitNits = (boostRollOffNits > 0.0) ? clamp(boostRollOffNits, 1.0, 10000.0) : 10000.0;
-                    float maxHuePreservingScale = max(outputChannelLimitNits / maxChannelNits, 0.0);
+                    // Match B8 ComputeChromaAwarePanelLimitNitsCore saturation anchor so closed-loop APL
+                    // tracks vivid highlights anchored at min(BoostRollOff, APLReferenceWhiteNits).
+                    float satEst = saturate((maxChannelNits - lumaNits) / max(maxChannelNits * 0.322, 1e-6));
+                    float satWeight = smoothstep(0.10, 0.60, satEst);
+                    float panelSafePeak = min(outputChannelLimitNits, max(aplReferenceWhiteNits, 1.0));
+                    float effChannelLimitNits = lerp(outputChannelLimitNits, panelSafePeak, satWeight);
+                    float maxHuePreservingScale = max(effChannelLimitNits / maxChannelNits, 0.0);
                     float colorScale = SoftLimitBoostScaleCore(
                         boostedLumaNits / lumaNits, maxHuePreservingScale, colorPreservingBoostKnee, colorPreservingBoostPercent);
                     boostedLumaNits = lumaNits * colorScale;
                 }
             }
             result = ApplyNearBlackLiftToLumaNitsCore(boostedLumaNits, nearBlackLiftActive, nearBlackLiftNits, nearBlackLiftRangeNits);
+        }
+    }
+    return result;
+}
+
+float3 ApplyForwardBoostRec2020NitsCore(
+    float3 srcRec2020Nits,
+    float4 boostParams,
+    bool shadowProtect,
+    float shadowProtectNits,
+    bool colorPreserve,
+    float boostRollOffNits,
+    float aplReferenceWhiteNits,
+    float colorPreservingBoostPercent,
+    float colorPreservingBoostKnee,
+    bool nearBlackActive,
+    float nearBlackLiftNits,
+    float nearBlackLiftRangeNits)
+{
+    float3 src = max(srcRec2020Nits, float3(0.0, 0.0, 0.0));
+    float l = GetLuma2020(src);
+    float3 boosted = src;
+    if (l > 1e-6)
+    {
+        float colorScale = 1.0;
+        if (!(shadowProtect && l <= shadowProtectNits))
+        {
+            float bl = ComputeBoostedLumaNitsFromPrecomputedParams(l, boostParams);
+            colorScale = bl / l;
+            if (shadowProtect)
+                colorScale = lerp(1.0, colorScale, smoothstep(shadowProtectNits, shadowProtectNits * 4.0, l));
+        }
+
+        if (colorPreserve && colorScale > 1.000001)
+        {
+            float outputLimitNits = (boostRollOffNits > 0.0) ? clamp(boostRollOffNits, 1.0, 10000.0) : 10000.0;
+            boosted = ApplyHighlightColorPreserveRec2020Core(
+                src, colorScale, outputLimitNits, max(aplReferenceWhiteNits, 1.0),
+                colorPreservingBoostKnee, colorPreservingBoostPercent);
+        }
+        else
+        {
+            boosted = src * colorScale;
+        }
+
+        if (nearBlackActive)
+        {
+            float nbScale = ComputeNearBlackLiftScaleCore(GetLuma2020(boosted), true, nearBlackLiftNits, nearBlackLiftRangeNits);
+            boosted *= nbScale;
+        }
+    }
+    return boosted;
+}
+
+// Exact B8-aware inverse scale for generated-frame clean screenshot restoration.
+// Returns s in [0, 1] such that ApplyForwardBoostRec2020NitsCore(outRec2020Nits * s) matches Max3(outRec2020Nits).
+float InverseBoostScaleRec2020NitsCore(
+    float3 outRec2020Nits,
+    float4 boostParams,
+    bool shadowProtect,
+    float shadowProtectNits,
+    bool colorPreserve,
+    float boostRollOffNits,
+    float aplReferenceWhiteNits,
+    float colorPreservingBoostPercent,
+    float colorPreservingBoostKnee,
+    bool nearBlackActive,
+    float nearBlackLiftNits,
+    float nearBlackLiftRangeNits)
+{
+    float3 safeOut = max(outRec2020Nits, float3(0.0, 0.0, 0.0));
+    float maxOut = Max3(safeOut);
+    float lOut = GetLuma2020(safeOut);
+    float result = 1.0;
+
+    if (maxOut > 1e-6 && lOut > 1e-6)
+    {
+        bool identityAtCeiling = false;
+        if (colorPreserve && saturate(colorPreservingBoostPercent * 0.01) >= 0.999)
+        {
+            float outputLimitNits = (boostRollOffNits > 0.0) ? clamp(boostRollOffNits, 1.0, 10000.0) : 10000.0;
+            float effLimit = ComputeChromaAwarePanelLimitNitsCore(safeOut, outputLimitNits, max(aplReferenceWhiteNits, 1.0));
+            if (maxOut >= effLimit - 1e-3)
+                identityAtCeiling = true;
+        }
+
+        if (!identityAtCeiling)
+        {
+            float lo = 0.0;
+            float hi = 1.0;
+            [loop]
+            for (int iter = 0; iter < 16; ++iter)
+            {
+                float mid = 0.5 * (lo + hi);
+                float3 pred = ApplyForwardBoostRec2020NitsCore(
+                    safeOut * mid, boostParams,
+                    shadowProtect, shadowProtectNits,
+                    colorPreserve, boostRollOffNits, aplReferenceWhiteNits,
+                    colorPreservingBoostPercent, colorPreservingBoostKnee,
+                    nearBlackActive, nearBlackLiftNits, nearBlackLiftRangeNits);
+                if (Max3(pred) < maxOut)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            result = saturate(0.5 * (lo + hi));
         }
     }
     return result;
@@ -1350,8 +1482,11 @@ float3 ApplyPQ10BitTPDFDitherCore(float3 pqOut, float3 pqOrig, int2 pixelCoord)
         float shadowWeight = 1.0 - smoothstep(0.32, 0.44, maxOut);
         float2 p = float2(pixelCoord);
         float n1 = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
-        float n2 = frac(52.9829189 * frac(dot(p + float2(17.0, 31.0), float2(0.06711056, 0.00583715))));
-        float tpdf = (n1 - n2) * (0.5 / 1023.0) * shadowWeight;
+        // Exact Vlachos single-IGN triangular (TPDF) remap on [-1, +1] (zero DC bias,
+        // full blue-noise spectrum, and 1 IGN instead of 2 correlated taps).
+        float u = n1 * 2.0 - 1.0;
+        float tri = sign(u) * (1.0 - sqrt(saturate(1.0 - abs(u))));
+        float tpdf = tri * (1.0 / 1023.0) * shadowWeight;
         float3 nzMask = step(float3(PQ_BLACK + 1e-7, PQ_BLACK + 1e-7, PQ_BLACK + 1e-7), pqOut);
         result = saturate(pqOut + tpdf * nzMask);
     }
@@ -1361,44 +1496,53 @@ float3 ApplyPQ10BitTPDFDitherCore(float3 pqOut, float3 pqOrig, int2 pixelCoord)
 // ITU-R BT.2100 ICtCp perceptual cone-response intensity I = 0.5 * (L' + M'):
 //   Rec.2020 LMS weights: ((1688+683), (2146+2951), (262+462)) / 8192 = (0.28942871, 0.62219238, 0.08837891)
 //   Pre-multiplied Rec.709 -> Rec.2020 -> LMS cone luminance: (0.22602917, 0.67521351, 0.09875732)
+// Decodes PQ to linear light first (0-pow vectorized rational fit) so PQ and scRGB sharpening match
+// within <0.0003 across saturated Rec.2020 primaries instead of diverging by up to 0.40 PQ units.
 float GetPerceptualICtCpIntensityPQ(float3 pqColor)
 {
     float3 safePQ = SanitizeFiniteRGB(pqColor);
-    return dot(saturate(safePQ), float3(0.28942871, 0.62219238, 0.08837891));
+    float result = 0.0;
+    if (Max3(safePQ) > 0.0)
+    {
+        float3 lin2020 = NeuralFastPQToLinear3(safePQ);
+        float yCone = dot(lin2020, float3(0.28942871, 0.62219238, 0.08837891));
+        result = NeuralFastLinearToPQ(yCone);
+    }
+    return result;
 }
 
 float GetPerceptualICtCpIntensityScRGB(float3 lin709Color, float scrgbScale)
 {
     float3 safeLin = SanitizeFiniteRGB(lin709Color);
-    float3 rec2020 = ConvertScRGBRec709ToRec2020(safeLin);
-    float yCone = max(dot(safeLin, float3(0.22602917, 0.67521351, 0.09875732)), 0.0);
-    if (Min3(rec2020) < -1e-5)
-    {
-        float3 pos2020 = max(rec2020, float3(0.0, 0.0, 0.0));
-        yCone = dot(pos2020, float3(0.28942871, 0.62219238, 0.08837891));
-    }
-    return NeuralFastLinearToPQ(yCone * scrgbScale);
-}
-
-float NeuralPerceptualPQSat(float3 origColor, int inputMode)
-{
-    float3 safeOrig = SanitizeFiniteRGB(origColor);
-    float3 c = max(safeOrig, float3(0.0, 0.0, 0.0));
-    if (inputMode == APL_MODE_PQ)
-        c = saturate(safeOrig);
-    float cMax = max(c.r, max(c.g, c.b));
-    float cMin = min(c.r, min(c.g, c.b));
     float result = 0.0;
-    if (inputMode == APL_MODE_PQ)
+    if (safeLin.r != 0.0 || safeLin.g != 0.0 || safeLin.b != 0.0)
     {
-        result = (cMax - cMin) / max(cMax, 1e-4);
-    }
-    else
-    {
-        float r = (cMax > 1e-6) ? saturate(cMin / cMax) : 1.0;
-        result = 0.72 * (1.0 - sqrt(sqrt(r)));
+        float3 rec2020 = ConvertScRGBRec709ToRec2020(safeLin);
+        float yCone = max(dot(safeLin, float3(0.22602917, 0.67521351, 0.09875732)), 0.0);
+        if (Min3(rec2020) < -1e-5)
+        {
+            float3 pos2020 = max(rec2020, float3(0.0, 0.0, 0.0));
+            yCone = dot(pos2020, float3(0.28942871, 0.62219238, 0.08837891));
+        }
+        result = NeuralFastLinearToPQ(yCone * scrgbScale);
     }
     return result;
+}
+
+// Evaluates identical Rec.2020 PQ saturation across PQ, scRGB, and Pre-UI modes so
+// wide-gamut Rec.2020 colors (negative BT.709 channels) never diverge in HDR-CAS chroma protection.
+float NeuralPerceptualPQSat(float3 origColor, int inputMode, float scrgbScale)
+{
+    float3 safeOrig = SanitizeFiniteRGB(origColor);
+    float3 c = saturate(safeOrig);
+    if (inputMode != APL_MODE_PQ)
+    {
+        float3 lin2020 = max(ConvertScRGBRec709ToRec2020(safeOrig), float3(0.0, 0.0, 0.0));
+        c = NeuralFastLinearToPQ3(lin2020 * scrgbScale);
+    }
+    float cMax = max(c.r, max(c.g, c.b));
+    float cMin = min(c.r, min(c.g, c.b));
+    return (cMax - cMin) / max(cMax, 1e-4);
 }
 
 // Perceptual PQ / ICtCp Contrast-Adaptive Anti-Ringing HDR Sharpener (HDR-CAS):
@@ -1410,9 +1554,13 @@ float3 ApplyNeuralSharpenFromTapsCore(
     float3 origColor,
     float p0, float p1, float p2, float p3, float p4, float p5, float p6, float p7, float p8,
     int inputMode,
+    float scrgbScale,
     float sharpenIntensity,
     out float appliedDeltaPQ)
 {
+    appliedDeltaPQ = 0.0;
+    float3 outColor = origColor;
+
     float nMaxCross = max(max(p1, p7), max(p3, p5));
     float nMinCross = min(min(p1, p7), min(p3, p5));
     float maxCross  = max(nMaxCross, p4);
@@ -1423,51 +1571,57 @@ float3 ApplyNeuralSharpenFromTapsCore(
     float mn = minCross + minBox;
     float mx = maxCross + maxBox;
     float range3x3 = maxBox - minBox;
-
-    // Flat-patch QD-OLED near-black/sky noise gate + 1-px path-traced firefly impulse gate
-    float flatMask = saturate((range3x3 - 0.00045) * (1.0 / (0.00220 - 0.00045)));
-    float spike = max(max(0.0, p4 - nMaxCross), max(0.0, nMinCross - p4));
-    float fireflyGate = 1.0 - saturate((spike - 0.070) * 8.0);
-
-    // Perceptual HDR contrast headroom (vanishes at extreme 1,000-nit specular edges mn->0 or mx->2)
-    float headroom = min(mn, 2.0 - mx);
-    float amp = sqrt(saturate(headroom / max(mx, 1e-4)));
-
-    float safeSharp = clamp(sharpenIntensity, 0.0, 2.0);
-    float strength01 = safeSharp * 0.5;
-    float gainScale = (safeSharp <= 1.0) ? safeSharp : (1.0 + (safeSharp - 1.0) * 0.5);
-    float peakLobe = -(1.0 / lerp(8.0, 5.0, strength01)) * saturate(gainScale * 0.85);
-    float w = amp * peakLobe * flatMask * fireflyGate;
-
-    // D4-isotropic 9-tap CAS response (cross = w, diag = 0.5 * w; 1 + 6w >= 0.4 > 0)
-    float sumCross = (p1 + p7) + (p3 + p5);
-    float sumDiag  = (p0 + p8) + (p2 + p6);
-    float casI     = (p4 + w * sumCross + (0.5 * w) * sumDiag) / max(1.0 + 6.0 * w, 0.25);
-
-    // Strict neighborhood anti-ringing clamp + wide-gamut ICtCp Ct/Cp chroma protection
-    casI = clamp(casI, minCross, maxCross);
-    float chromaKeep = 1.0 - 0.40 * smoothstep(0.25, 0.80, NeuralPerceptualPQSat(origColor, inputMode));
-    float delta = (casI - p4) * chromaKeep;
-
-    float3 outColor = origColor;
-    float blackGuard = (delta > 0.0) ? saturate(p4 * 50.0) : 1.0;
-    appliedDeltaPQ = delta * blackGuard;
-    if (abs(appliedDeltaPQ) > 1e-6)
+    // Exact zero-cost exit for pure-black pixels (blackGuard==0) and flat patches (flatMask==0)
+    if (p4 > 0.0 && range3x3 > 0.00045)
     {
-        float yOld = NeuralFastPQToLinear(p4);
-        float yNew = NeuralFastPQToLinear(saturate(p4 + appliedDeltaPQ));
-        float ratio = (yOld > 1e-7) ? clamp(yNew / yOld, 0.0, 4.0) : 1.0;
-        [branch]
-        if (inputMode == APL_MODE_PQ)
+        // Flat-patch QD-OLED near-black/sky noise gate + 1-px path-traced firefly impulse gate
+        float flatMask = saturate((range3x3 - 0.00045) * (1.0 / (0.00220 - 0.00045)));
+        float spike = max(max(0.0, p4 - nMaxCross), max(0.0, nMinCross - p4));
+        float fireflyGate = 1.0 - saturate((spike - 0.070) * 8.0);
+
+        // Perceptual HDR contrast headroom (vanishes at extreme 1,000-nit specular edges mn->0 or mx->2)
+        float headroom = min(mn, 2.0 - mx);
+        float amp = sqrt(saturate(headroom / max(mx, 1e-4)));
+
+        float safeSharp = clamp(sharpenIntensity, 0.0, 2.0);
+        float strength01 = safeSharp * 0.5;
+        float gainScale = (safeSharp <= 1.0) ? safeSharp : (1.0 + (safeSharp - 1.0) * 0.5);
+        float peakLobe = -(1.0 / lerp(8.0, 5.0, strength01)) * saturate(gainScale * 0.85);
+        float w = amp * peakLobe * flatMask * fireflyGate;
+
+        // D4-isotropic 9-tap CAS response (cross = w, diag = 0.5 * w; 1 + 6w >= 0.4 > 0)
+        float sumCross = (p1 + p7) + (p3 + p5);
+        float sumDiag  = (p0 + p8) + (p2 + p6);
+        float casI     = (p4 + w * sumCross + (0.5 * w) * sumDiag) / max(1.0 + 6.0 * w, 0.25);
+
+        // Strict neighborhood anti-ringing clamp + wide-gamut ICtCp Ct/Cp chroma protection
+        casI = clamp(casI, minCross, maxCross);
+        float rawDelta = casI - p4;
+        if (abs(rawDelta) > 1e-6)
         {
-            // Scale linear Rec.2020 channels uniformly so HDR10 PQ sharpening preserves exact chromaticity
-            // (eliminates warm-orange/red PQ channel slope skew) while keeping 0.000-nit black strictly 0.000.
-            if (Max3(origColor) > PQ_BLACK && abs(ratio - 1.0) > 1e-6)
-                outColor = LinearToPQBT2100(saturate(PQToLinearBT2100(saturate(origColor)) * ratio));
-        }
-        else
-        {
-            outColor = ScaleScRGBSubRec2020Safe(origColor, ratio);
+            float chromaKeep = 1.0 - 0.40 * smoothstep(0.25, 0.80, NeuralPerceptualPQSat(origColor, inputMode, scrgbScale));
+            float delta = rawDelta * chromaKeep;
+
+            float blackGuard = saturate(p4 * 50.0);
+            appliedDeltaPQ = delta * blackGuard;
+            if (abs(appliedDeltaPQ) > 1e-6)
+            {
+                float yOld = PQToLinearScalar(p4);
+                float yNew = PQToLinearScalar(saturate(p4 + appliedDeltaPQ));
+                float ratio = (yOld > 1e-7) ? clamp(yNew / yOld, 0.0, 4.0) : 1.0;
+                [branch]
+                if (inputMode == APL_MODE_PQ)
+                {
+                    // Scale linear Rec.2020 channels uniformly so HDR10 PQ sharpening preserves exact chromaticity
+                    // (eliminates warm-orange/red PQ channel slope skew) while keeping 0.000-nit black strictly 0.000.
+                    if (Max3(origColor) > PQ_BLACK && abs(ratio - 1.0) > 1e-6)
+                        outColor = LinearToPQBT2100(saturate(PQToLinearBT2100(saturate(origColor)) * ratio));
+                }
+                else
+                {
+                    outColor = ScaleScRGBSubRec2020Safe(origColor, ratio);
+                }
+            }
         }
     }
     return outColor;

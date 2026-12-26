@@ -491,9 +491,13 @@ inline void EnsureCollisionSafePresetBackup(const std::filesystem::path &target)
     }
 }
 
-inline bool AtomicUpdateIniSection(const std::string &path_utf8, const char *section_name,
-                                   const std::vector<std::pair<std::string, std::string>> &pairs) {
-    if (path_utf8.empty()) return false;
+struct IniSectionBlock {
+    const char *name = nullptr;
+    std::vector<std::pair<std::string, std::string>> pairs;
+};
+
+inline bool AtomicUpdateIniSections(const std::string &path_utf8, const std::vector<IniSectionBlock> &sections) {
+    if (path_utf8.empty() || sections.empty()) return false;
     const std::filesystem::path target = Utf8ToPath(path_utf8);
     std::vector<std::string> lines;
     std::string newline_seq = "\r\n";
@@ -530,38 +534,47 @@ inline bool AtomicUpdateIniSection(const std::string &path_utf8, const char *sec
         EnsureCollisionSafePresetBackup(target);
     }
 
+    std::vector<bool> wrote(sections.size(), false);
     std::vector<std::string> out_lines;
-    out_lines.reserve(lines.size() + pairs.size() + 2);
-    bool skipping_sec = false;
-    bool wrote_sec = false;
+    out_lines.reserve(lines.size() + sections.size() * 32);
+    bool skipping = false;
 
-    auto emit_section = [&]() {
-        out_lines.push_back(std::string("[") + section_name + "]");
-        for (const auto &kv : pairs)
+    auto emit_block = [&](size_t idx) {
+        out_lines.push_back(std::string("[") + sections[idx].name + "]");
+        for (const auto &kv : sections[idx].pairs)
             out_lines.push_back(kv.first + "=" + kv.second);
-        wrote_sec = true;
+        wrote[idx] = true;
     };
 
     for (const auto &l : lines) {
         std::string t = TrimCopy(l);
         if (!t.empty() && t.front() == '[' && t.back() == ']') {
             std::string sec = TrimCopy(t.substr(1, t.size() - 2));
-            if (_stricmp(sec.c_str(), section_name) == 0) {
-                if (!wrote_sec) emit_section();
-                skipping_sec = true;
-                continue;
-            } else {
-                skipping_sec = false;
+            int match_idx = -1;
+            for (size_t i = 0; i < sections.size(); ++i) {
+                if (sections[i].name && _stricmp(sec.c_str(), sections[i].name) == 0) {
+                    match_idx = static_cast<int>(i);
+                    break;
+                }
             }
+            if (match_idx >= 0) {
+                if (!wrote[static_cast<size_t>(match_idx)])
+                    emit_block(static_cast<size_t>(match_idx));
+                skipping = true;
+                continue;
+            }
+            skipping = false;
         }
-        if (!skipping_sec)
+        if (!skipping)
             out_lines.push_back(l);
     }
 
-    if (!wrote_sec) {
-        if (!out_lines.empty() && !out_lines.back().empty())
-            out_lines.emplace_back("");
-        emit_section();
+    for (size_t i = 0; i < sections.size(); ++i) {
+        if (!wrote[i] && sections[i].name) {
+            if (!out_lines.empty() && !out_lines.back().empty())
+                out_lines.emplace_back("");
+            emit_block(i);
+        }
     }
 
     std::string out_bytes;
@@ -597,6 +610,14 @@ inline bool AtomicUpdateIniSection(const std::string &path_utf8, const char *sec
     return true;
 }
 
+inline bool AtomicUpdateIniSection(const std::string &path_utf8, const char *section_name,
+                                   const std::vector<std::pair<std::string, std::string>> &pairs) {
+    if (!section_name) return false;
+    std::vector<IniSectionBlock> blocks;
+    blocks.push_back(IniSectionBlock{ section_name, pairs });
+    return AtomicUpdateIniSections(path_utf8, blocks);
+}
+
 inline std::string GetPresetPathString(reshade::api::effect_runtime *runtime) {
     if (!runtime) return {};
     char buf[1024] = {};
@@ -604,6 +625,17 @@ inline std::string GetPresetPathString(reshade::api::effect_runtime *runtime) {
     runtime->get_current_preset_path(buf, &sz);
     if (buf[0] == '\0') return {};
     return std::string(buf);
+}
+
+// Allocation-free preset path change check for per-frame OnReShadePresent hot path.
+inline bool HasPresetPathChanged(reshade::api::effect_runtime *runtime, const std::string &loaded_preset_path) {
+    if (!runtime) return false;
+    char buf[1024] = {};
+    size_t sz = sizeof(buf);
+    runtime->get_current_preset_path(buf, &sz);
+    if (buf[0] == '\0') return false;
+    const size_t len = std::strlen(buf);
+    return (len != loaded_preset_path.size()) || (std::memcmp(buf, loaded_preset_path.data(), len) != 0);
 }
 
 // ============================================================================

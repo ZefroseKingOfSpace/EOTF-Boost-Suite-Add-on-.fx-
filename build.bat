@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 if /i "%~1"=="--check" (
     echo ============================================================
-    echo  WuWa HDR ^& FO32U2P Suite - Single-Source Drift Check
+    echo  High-Performance EOTF Boost Suite - Single-Source Drift Check
     echo ============================================================
     echo.
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_shaders.ps1" -Check
@@ -20,7 +20,7 @@ if /i "%~1"=="--check" (
 )
 
 echo ============================================================
-echo  WuWa HDR ^& FO32U2P Suite - Unified Visual Studio Build
+echo  High-Performance EOTF Boost Suite - Unified Visual Studio Build
 echo  1. shaders\EOTF_Boost_FO32U2P_F06_v3.fx
 echo  2. shaders\GlareBloom.fx
 echo  3. output\WuWa_GlareBloom.addon64            ^(GlareBloom^)

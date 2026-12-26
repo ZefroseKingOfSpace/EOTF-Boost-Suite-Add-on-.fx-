@@ -68,10 +68,27 @@ float4 main(noperspective float4 inUV : TEXCOORD0) : SV_Target0
         t2.GetDimensions(tw2, th2);
         t3.GetDimensions(tw3, th3);
 
+        // Calibrated dual-lobe CIE 146:2002 (tight corneal peak + exact annular lenticular veiling skirt)
+        // scaled by relative mip ratio for 100% resolution invariance across 1080p/1440p/4K.
         float4 widths = max(float4((float)tw0, (float)tw1, (float)tw2, (float)tw3), 1.0);
-        float4 theta  = 60.0 / widths;
-        float4 g      = 10.0 / (theta * theta + 0.25);
-        float  sumG   = g.x + g.y + g.z + g.w;
+        float4 relScale = max(widths.xxxx / widths, 1.0);
+        float4 bHi = 0.10 * relScale;
+        float4 bLo = float4(0.0, bHi.x, bHi.y, bHi.z);
+        bHi = max(bHi, bLo + 0.04);
+        float4 activeMask = step(float4(1e-6, 1e-6, 1e-6, 1e-6), origW);
+
+        const float inv2ScSq = 1.0 / (2.0 * 0.08 * 0.08);
+        float4 cLobe = max(exp(-bLo * bLo * inv2ScSq) - exp(-bHi * bHi * inv2ScSq), 0.0) * activeMask;
+        float sumC = cLobe.x + cLobe.y + cLobe.z + cLobe.w;
+        float4 cNorm = (sumC > 1e-6) ? (cLobe / sumC) : float4(0.0, 0.0, 0.0, 0.0);
+
+        const float tvSq = 0.18 * 0.18;
+        float4 vLobe = max(rsqrt(bLo * bLo + tvSq) - rsqrt(bHi * bHi + tvSq), 0.0) * activeMask;
+        float sumV = vLobe.x + vLobe.y + vLobe.z + vLobe.w;
+        float4 vNorm = (sumV > 1e-6) ? (vLobe / sumV) : float4(0.0, 0.0, 0.0, 0.0);
+
+        float4 g = (cNorm * 0.55 + vNorm * 0.45) * activeMask;
+        float  sumG = g.x + g.y + g.z + g.w;
         float  normScale = (sumG > 1e-6) ? (sumOrig / sumG) : 0.0;
         float4 glareW = g * normScale;
 

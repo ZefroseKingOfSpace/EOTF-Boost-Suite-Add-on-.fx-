@@ -473,6 +473,8 @@ inline constexpr Translation kTranslations[] = {
     { "Before HUD (UI Match)", "HUD 之前（界面匹配）" },
     { "Before HUD (Blend Fallback)", "HUD 之前（混合回退）" },
     { "After HUD (Present Fallback)", "HUD 之后（呈现回退）" },
+    { "Before HUD (Pre-UI Ring)", "HUD 之前（UI 前代理环）" },
+    { "After HUD (Pre-FG 1x)", "HUD 之后（帧生成前 1x）" },
     { "Skipped (2D Menu)", "已跳过（2D 菜单）" },
 
     // WuWa Footer

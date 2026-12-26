@@ -221,7 +221,7 @@ static const float NIT_POINTS[NIT_COUNT] =
 
 
 #if ENABLE_APL_GRAPH
-// Measured 2D APL x Nit compensation table and window curves (used only by the optional debug graph).
+// Measured 2D APL x Nit compensation table anchored to FO32U2P (F06) COMP_APL_1D endpoints (used only by the optional debug graph).
 static const float GRAPH_COMP_TABLE_2D[GRAPH_APL_COUNT * NIT_COUNT] =
 {
 
@@ -229,50 +229,41 @@ static const float GRAPH_COMP_TABLE_2D[GRAPH_APL_COUNT * NIT_COUNT] =
     1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000,
     1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000, 1.000000,
 
+    1.233395, 1.236888, 1.255275, 1.267991, 1.276666, 1.263508, 1.292266, 1.276580,
+    1.292887, 1.293473, 1.309588, 1.307922, 1.302702, 1.308747, 1.310281, 1.312918,
+    1.315517, 1.333837, 1.329807, 1.331974, 1.334584, 1.332813, 1.348872, 1.357455,
 
-    1.275485, 1.279098, 1.298112, 1.311262, 1.320233, 1.306626, 1.336365, 1.320144,
-    1.337008, 1.337614, 1.354279, 1.352556, 1.347158, 1.353409, 1.354995, 1.357722,
-    1.360410, 1.379355, 1.375188, 1.377428, 1.380128, 1.378296, 1.394903, 1.403779,
+    1.583267, 1.534633, 1.547829, 1.578677, 1.592686, 1.601911, 1.599581, 1.594592,
+    1.605376, 1.585300, 1.621621, 1.619005, 1.612572, 1.617666, 1.623802, 1.627085,
+    1.629664, 1.633169, 1.627387, 1.649640, 1.652894, 1.665824, 1.676017, 1.685938,
 
+    2.174787, 2.093334, 2.085641, 2.058206, 2.074070, 2.093729, 2.099024, 2.074471,
+    2.107910, 2.098754, 2.134843, 2.105313, 2.093668, 2.104853, 2.107489, 2.094858,
+    2.115994, 2.143500, 2.134599, 2.123909, 2.147954, 2.148460, 2.160846, 2.178649,
 
-    1.636865, 1.586585, 1.600228, 1.632120, 1.646603, 1.656140, 1.653732, 1.648574,
-    1.659723, 1.638967, 1.676518, 1.673813, 1.667162, 1.672429, 1.678772, 1.682167,
-    1.684833, 1.688457, 1.682479, 1.705485, 1.708849, 1.722217, 1.732755, 1.743012,
+    2.512264, 2.406545, 2.417942, 2.381625, 2.380107, 2.393715, 2.398009, 2.378679,
+    2.400385, 2.407232, 2.414936, 2.395944, 2.387126, 2.394404, 2.395161, 2.407291,
+    2.407836, 2.405944, 2.406344, 2.406726, 2.416403, 2.424094, 2.435879, 2.457069,
 
+    2.677630, 2.584944, 2.588671, 2.562856, 2.528502, 2.549563, 2.556750, 2.537299,
+    2.554019, 2.556268, 2.571855, 2.568438, 2.537334, 2.549395, 2.547966, 2.544648,
+    2.549537, 2.553349, 2.556791, 2.559064, 2.572096, 2.565533, 2.596659, 2.606690,
 
-    2.222370, 2.139135, 2.131274, 2.103239, 2.119450, 2.139539, 2.144950, 2.119860,
-    2.154030, 2.144674, 2.181553, 2.151376, 2.139477, 2.150906, 2.153600, 2.140693,
-    2.162291, 2.190399, 2.181303, 2.170379, 2.194950, 2.195467, 2.208124, 2.226317,
+    2.794079, 2.699703, 2.669306, 2.660890, 2.632718, 2.632461, 2.648341, 2.638058,
+    2.650999, 2.648098, 2.659678, 2.644222, 2.619636, 2.627355, 2.624937, 2.629911,
+    2.637665, 2.641061, 2.634527, 2.642438, 2.653914, 2.655938, 2.672850, 2.696116,
 
+    2.847137, 2.758205, 2.740163, 2.723835, 2.675207, 2.683548, 2.706167, 2.684925,
+    2.703221, 2.693406, 2.713009, 2.689288, 2.667626, 2.678556, 2.676795, 2.690273,
+    2.692529, 2.694578, 2.686010, 2.689534, 2.708262, 2.706428, 2.724688, 2.747253,
 
-    2.574646, 2.466301, 2.477981, 2.440763, 2.439207, 2.453153, 2.457554, 2.437744,
-    2.459988, 2.467005, 2.474901, 2.455437, 2.446400, 2.453859, 2.454635, 2.467066,
-    2.467625, 2.465686, 2.466095, 2.466487, 2.476404, 2.484286, 2.496364, 2.518080,
+    3.070730, 2.986862, 2.935951, 2.950562, 2.904934, 2.902158, 2.914910, 2.887290,
+    2.924465, 2.907533, 2.932223, 2.915210, 2.885453, 2.890465, 2.890047, 2.903041,
+    2.909111, 2.910486, 2.894720, 2.914848, 2.918670, 2.927198, 2.947309, 2.972496,
 
-
-    2.748700, 2.653554, 2.657380, 2.630880, 2.595614, 2.617234, 2.624612, 2.604644,
-    2.621808, 2.624117, 2.640117, 2.636610, 2.604680, 2.617061, 2.615594, 2.612188,
-    2.617207, 2.621120, 2.624654, 2.626987, 2.640365, 2.633628, 2.665580, 2.675877,
-
-
-    2.916959, 2.818433, 2.786699, 2.777913, 2.748502, 2.748234, 2.764812, 2.754077,
-    2.767587, 2.764558, 2.776648, 2.760512, 2.734844, 2.742903, 2.740379, 2.745571,
-    2.753666, 2.757212, 2.750390, 2.758649, 2.770630, 2.772743, 2.790399, 2.814688,
-
-
-    3.005716, 2.911831, 2.892784, 2.875547, 2.824210, 2.833016, 2.856895, 2.834469,
-    2.853785, 2.843423, 2.864118, 2.839076, 2.816207, 2.827746, 2.825887, 2.840115,
-    2.842497, 2.844660, 2.835615, 2.839335, 2.859106, 2.857170, 2.876447, 2.900269,
-
-
-    3.227778, 3.139621, 3.086106, 3.101464, 3.053503, 3.050585, 3.063989, 3.034956,
-    3.074032, 3.056235, 3.082187, 3.064304, 3.033025, 3.038294, 3.037854, 3.051513,
-    3.057893, 3.059339, 3.042766, 3.063924, 3.067941, 3.076905, 3.098045, 3.124520,
-
-   
-    3.605147, 3.469041, 3.422317, 3.396852, 3.379085, 3.350383, 3.331431, 3.333736,
-    3.385554, 3.346382, 3.380603, 3.345667, 3.325029, 3.308191, 3.317324, 3.329362,
-    3.338411, 3.331323, 3.321922, 3.330550, 3.342307, 3.347892, 3.376754, 3.407354
+    3.446413, 3.316300, 3.271633, 3.247289, 3.230305, 3.202866, 3.184749, 3.186952,
+    3.236489, 3.199042, 3.231756, 3.198358, 3.178629, 3.162532, 3.171263, 3.182771,
+    3.191422, 3.184646, 3.175659, 3.183907, 3.195146, 3.200485, 3.228076, 3.257329
 };
 
 
@@ -1987,6 +1978,7 @@ float ComputePostBoostNitsForSample(float lumaNits, float maxChannelNits, float4
         ShadowProtectNits,
         IsColorPreserveEnabled(),
         BoostRollOff,
+        APLReferenceWhiteNits,
         ColorPreservingBoostPercent,
         COLOR_PRESERVING_BOOST_KNEE,
         IsNearBlackLiftActive(),
@@ -3305,9 +3297,9 @@ void RunNeuralSharpenMotionGroup(uint lane)
         float2 gridUV = float2(0.10, 0.10) + (float2(gtid) + 0.5) * (0.80 / 16.0);
         float3 sampleRGB = SanitizeFiniteRGB(tex2Dlod(ReShade::BackBuffer, float4(gridUV, 0.0, 0.0)).rgb);
         if (gs_NSMotionMode == APL_MODE_PQ)
-            curr = GetLuma2020(saturate(sampleRGB));
+            curr = GetPerceptualICtCpIntensityPQ(sampleRGB);
         else
-            curr = NeuralFastLinearToPQ(GetSafeScRGBLuma709(sampleRGB) * (max(SIGNAL_REFERENCE_NITS, 1.0) * 0.0001));
+            curr = GetPerceptualICtCpIntensityScRGB(sampleRGB, max(SIGNAL_REFERENCE_NITS, 1.0) * 0.0001);
         prev = tex2Dfetch(StorageNeuralMotionPrev, int2(gtid));
         tex2Dstore(StorageNeuralMotionPrev, int2(gtid), curr);
     }
@@ -3878,12 +3870,14 @@ float HL_Sample2x2BoxNits(int hx, int hy, bool isPQ, float refNits)
     float n10 = HL_SampleFullResNits(p10, isPQ, refNits);
     float n01 = HL_SampleFullResNits(p01, isPQ, refNits);
     float n11 = HL_SampleFullResNits(p11, isPQ, refNits);
-    // Edge-preserving 2x2 pre-filter: averages smooth/textured 2x2 quads to eliminate sub-pixel shimmer,
-    // while keeping crisp p00 across sharp step edges (> sigmaR in PQ) to prevent mixed-edge halos.
+    // Symmetric edge-preserving 2x2 pre-filter: averages smooth quads to eliminate sub-pixel shimmer,
+    // and uses the rotationally symmetric trimmed mean (middle 2 of 4 samples) across sharp step edges
+    // to eliminate the -0.5 px top-left shift of snapping to n00 while preventing mixed-edge halos.
     float nMin = min(min(n00, n10), min(n01, n11));
     float nMax = max(max(n00, n10), max(n01, n11));
     float qSpan = NeuralFastLinearToPQ(nMax * 0.0001) - NeuralFastLinearToPQ(nMin * 0.0001);
-    return (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * (n00 + n10 + n01 + n11)) : n00;
+    float nSum = n00 + n10 + n01 + n11;
+    return (qSpan <= max(HIGHLIGHT_DETAIL_EDGE_SIGMA, 0.005)) ? (0.25 * nSum) : (0.5 * (nSum - nMin - nMax));
 }
 
 float HL_ExtractPQAt(int hx, int hy, bool isPQ)
@@ -4052,7 +4046,7 @@ void CS_HL_BilateralV(uint3 groupID : SV_GroupID, uint3 threadID : SV_GroupThrea
     }
     barrier();
 
-    float vThresh = HL_SourceKneePQ_V - 0.015;
+    float vThresh = HL_SourceKneePQ_V - 3.0 * sigmaR;
     bool hasBright = false;
 
     [unroll]
@@ -4161,6 +4155,7 @@ float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, flo
     float yB = uv.y + py;
 
     float p0, p1, p2, p3, p4, p5, p6, p7, p8;
+    float scrgbScale = max(SIGNAL_REFERENCE_NITS, 1.0) * 0.0001;
     [branch]
     if (inputMode == APL_MODE_PQ)
     {
@@ -4176,7 +4171,6 @@ float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, flo
     }
     else
     {
-        float scrgbScale = max(SIGNAL_REFERENCE_NITS, 1.0) * 0.0001;
         p4 = GetPerceptualICtCpIntensityScRGB(origColor, scrgbScale);
         p0 = GetPerceptualICtCpIntensityScRGB(tex2Dlod(SamplerBackBufferPoint, float4(xL,   yT,   0.0, 0.0)).rgb, scrgbScale);
         p1 = GetPerceptualICtCpIntensityScRGB(tex2Dlod(SamplerBackBufferPoint, float4(uv.x, yT,   0.0, 0.0)).rgb, scrgbScale);
@@ -4189,7 +4183,7 @@ float3 ApplyNeuralSharpenHDRFast(float3 origColor, float2 uv, int inputMode, flo
     }
 
     float localDeltaPQ = 0.0;
-    float3 res = ApplyNeuralSharpenFromTapsCore(origColor, p0, p1, p2, p3, p4, p5, p6, p7, p8, inputMode, sharpenIntensity, localDeltaPQ);
+    float3 res = ApplyNeuralSharpenFromTapsCore(origColor, p0, p1, p2, p3, p4, p5, p6, p7, p8, inputMode, scrgbScale, sharpenIntensity, localDeltaPQ);
     appliedDeltaPQ = localDeltaPQ;
     return res;
 }

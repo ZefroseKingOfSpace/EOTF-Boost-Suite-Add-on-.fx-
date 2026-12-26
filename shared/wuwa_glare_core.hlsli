@@ -75,6 +75,15 @@ float3 WuWa_SanitizeColor(float3 c)
     );
 }
 
+bool WuWa_IsCleanFP16Output(float4 rgba)
+{
+    return WuWa_IsFinite3(rgba.rgb) && WuWa_IsFinite1(rgba.a) &&
+           rgba.r >= kWuWaMinSafeFP16 && rgba.r <= kWuWaMaxSafeFP16 &&
+           rgba.g >= kWuWaMinSafeFP16 && rgba.g <= kWuWaMaxSafeFP16 &&
+           rgba.b >= kWuWaMinSafeFP16 && rgba.b <= kWuWaMaxSafeFP16 &&
+           rgba.a >= kWuWaMinSafeFP16 && rgba.a <= kWuWaMaxSafeFP16;
+}
+
 float4 WuWa_ClampFP16Output(float4 rgba)
 {
     return float4(
@@ -365,7 +374,8 @@ float3 WuWa_PQToLMS(float3 lmsPQ)
     const float c1 = 3424.0 / 4096.0;
     const float c2 = 2413.0 / 128.0;
     const float c3 = 2392.0 / 128.0;
-    float3 p = pow(clamp(lmsPQ, float3(0.0, 0.0, 0.0), float3(1.005, 1.005, 1.005)), 1.0 / m2);
+    // Upper bound 1.185 spans the full 0..60,000-nit LMSToPQ range (PQ(60000) ~= 1.1682) losslessly.
+    float3 p = pow(clamp(lmsPQ, float3(0.0, 0.0, 0.0), float3(1.185, 1.185, 1.185)), 1.0 / m2);
     float3 num = max(p - c1, float3(0.0, 0.0, 0.0));
     float3 den = max(c2 - c3 * p, float3(1e-6, 1e-6, 1e-6));
     return pow(num / den, 1.0 / m1) * 10000.0;
@@ -403,14 +413,45 @@ float3 WuWa_ICtCpToRec2020Nits(float3 ictcp)
     return clamp(rgb, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
 }
 
+// Constant-luminance, CIE-xy hue-exact, C^inf-smooth linear Rec.2020 chroma scaler
+// (function name/signature retained for call-site parity). Preserves exact 0.000-nit black,
+// satScale == 1.0 identity, exact 1.000x Rec.2020 luminance across all satScale, 0.000-deg
+// CIE xy dominant-wavelength hue, and C^inf-smooth L4 rolloff strictly inside [0, kWuWaMaxSafeBloomNits]^3
+// (zero C0 boundary crease, zero Blue->Purple/Magenta shift, zero pow()/3x3 matrix overhead).
 float3 WuWa_ScaleChromaICtCp(float3 rec2020Nits, float satScale)
 {
-    float3 res = max(rec2020Nits, float3(0.0, 0.0, 0.0));
-    if (WuWa_PeakChannel(res) > 1e-5 && abs(satScale - 1.0) > 1e-4)
+    float3 src = clamp(rec2020Nits, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
+    float3 res = src;
+    float Y = dot(src, kWuWaLumaRec2020);
+
+    if (Y > 1e-6 && abs(satScale - 1.0) > 1e-4)
     {
-        float3 ict = WuWa_Rec2020NitsToICtCp(res);
-        ict.yz *= max(satScale, 0.0);
-        res = WuWa_ICtCpToRec2020Nits(ict);
+        float sTarget = max(satScale, 0.0);
+        if (sTarget < 1.0)
+        {
+            res = lerp(float3(Y, Y, Y), src, sTarget);
+        }
+        else
+        {
+            float minCh = min(src.r, min(src.g, src.b));
+            float maxCh = WuWa_PeakChannel(src);
+            if (minCh > maxCh * 1e-5 && (maxCh - minCh) > Y * 1e-5)
+            {
+                float sNeg = Y / max(Y - minCh, 1e-6);
+                float sPos = (kWuWaMaxSafeBloomNits - Y) / max(maxCh - Y, 1e-6);
+                float sMax = max(1.0, min(sNeg, sPos));
+                float head = sMax - 1.0;
+                if (head > 1e-6)
+                {
+                    float x = min((sTarget - 1.0) / head, 100.0);
+                    float x2 = x * x;
+                    // rsqrt(sqrt(1 + x^4)) == (1 + x^4)^(-1/4) -> sEff strictly < sMax (C^inf smooth, zero crease)
+                    float sEff = 1.0 + head * (x * rsqrt(sqrt(1.0 + x2 * x2)));
+                    res = lerp(float3(Y, Y, Y), src, sEff);
+                }
+            }
+        }
+        res = clamp(res, float3(0.0, 0.0, 0.0), float3(kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits, kWuWaMaxSafeBloomNits));
     }
     return res;
 }
@@ -456,7 +497,8 @@ float3 WuWa_ExtractSoftKneeBloom(
     float thresh,
     float softKnee,
     float peakNits,
-    float3 lumaW)
+    float3 lumaW,
+    int colorSpaceMode)
 {
     float safeThresh = max(thresh, 1.0);
     float knee = max(safeThresh * saturate(softKnee), 1e-4);
@@ -467,23 +509,35 @@ float3 WuWa_ExtractSoftKneeBloom(
 
     float3 bloom = max(nits, float3(0.0, 0.0, 0.0)) * max(contrib, 0.0);
 
-    // Wide-gamut ICtCp high-luminance chroma reinforcement: prevents >600-nit Rec.2020 VFX cores
-    // from extracting bleached pastel glow while leaving neutral/warm-white lamps untouched.
+    // Wide-gamut linear Rec.2020 high-luminance chroma reinforcement: prevents >600-nit VFX cores
+    // from extracting bleached pastel glow while leaving neutral/warm-white lamps untouched
+    // (zero pow()/LMSToPQ/PQToLMS overhead; exact CIE-xy hue & Rec.2020 luminance conservation).
     float bMaxCh = WuWa_PeakChannel(bloom);
     float bMinCh = min(bloom.r, min(bloom.g, bloom.b));
     if (bMaxCh > safeThresh * 0.5 && (bMaxCh - bMinCh) > bMaxCh * 0.12)
     {
-        float3 ict = WuWa_Rec2020NitsToICtCp(bloom);
-        float chroma = length(ict.yz);
-        float satMask = smoothstep(0.06, 0.20, chroma) * smoothstep(0.55, 0.78, ict.x);
-        if (satMask > 0.001)
+        float3 bloom2020 = bloom;
+        if (colorSpaceMode == 3)
+            bloom2020 = max(WuWa_BT709ToBT2020(bloom), float3(0.0, 0.0, 0.0));
+        float b2020Max = WuWa_PeakChannel(bloom2020);
+        float b2020Min = min(bloom2020.r, min(bloom2020.g, bloom2020.b));
+        if (b2020Min > b2020Max * 1e-5)
         {
-            ict.yz *= (1.0 + 0.16 * satMask);
-            float3 reinforced = WuWa_ICtCpToRec2020Nits(ict);
-            float rePeak = WuWa_PeakChannel(reinforced);
-            if (rePeak > bMaxCh && rePeak > 1e-5)
-                reinforced *= (bMaxCh / rePeak);
-            bloom = reinforced;
+            float bLuma = dot(bloom2020, kWuWaLumaRec2020);
+            float linSat = (b2020Max - b2020Min) / max(b2020Max, 1e-5);
+            // sqrt(sqrt(bLuma)) maps [160..1550] nits -> [3.56..6.28] (matches PQ [0.55..0.78] with 0 pow())
+            float satMask = smoothstep(0.20, 0.65, linSat) * smoothstep(3.56, 6.28, sqrt(sqrt(max(bLuma, 0.0))));
+            if (satMask > 0.001)
+            {
+                float3 reinforced2020 = WuWa_ScaleChromaICtCp(bloom2020, 1.0 + 0.16 * satMask);
+                float3 reinforced = reinforced2020;
+                if (colorSpaceMode == 3)
+                    reinforced = max(WuWa_BT2020ToBT709(reinforced2020), float3(0.0, 0.0, 0.0));
+                float rePeak = WuWa_PeakChannel(reinforced);
+                if (rePeak > bMaxCh && rePeak > 1e-5)
+                    reinforced *= (bMaxCh / rePeak);
+                bloom = reinforced;
+            }
         }
     }
 
@@ -510,8 +564,9 @@ float3 WuWa_CombineJimenez13Tap(
     return max(sum, float3(0.0, 0.0, 0.0));
 }
 
-// Computes classic Jimenez/tent vs Stiles-Holladay / CIE ocular PSF 10/(theta^2 + 0.25) upsample weights.
-// Preserves Up3 total gain (h + u) so wide VFX/emissive color bleed stays brightness-invariant across ocularPSFCurve.
+// Computes classic Jimenez/tent vs dual-lobe CIE 146:2002 ocular PSF (tight corneal Gaussian peak +
+// wide Stiles-Holladay lenticular veiling skirt). GlareBlend orthogonally mixes corneal core vs. wide
+// skirt while OcularPSFCurve mixes Jimenez vs. dual-lobe, normalized to sum(wC) for exact brightness invariance.
 void WuWa_ComputeUpsampleWeights(
     int level,
     uint baseWidth,
@@ -531,42 +586,65 @@ void WuWa_ComputeUpsampleWeights(
     float wC2 = u * u * h;
     float wC3 = u * u * u * h;
     float wC4 = u * u * u * u;
+    float sumC = wC0 + wC1 + wC2 + wC3 + wC4;
 
-    int bw = max(int(baseWidth), 32);
-    float t0 = 60.0 / max((float)WUWA_MIP_DIM(bw, 2),  1.0);
-    float t1 = 60.0 / max((float)WUWA_MIP_DIM(bw, 4),  1.0);
-    float t2 = 60.0 / max((float)WUWA_MIP_DIM(bw, 8),  1.0);
-    float t3 = 60.0 / max((float)WUWA_MIP_DIM(bw, 16), 1.0);
-    float t4 = 60.0 / max((float)WUWA_MIP_DIM(bw, 32), 1.0);
+    // Exact 2x octave boundaries [0.00..1.28] deg (60-degree ref FOV, 100% resolution-invariant across 1080p/1440p/4K).
+    // Calibrated directly to published CIE 146:2002 (Vos & van den Berg 1999, age=25, p=0.5):
+    // Lobe 1: Tight corneal diffraction peak (2D Gaussian radial integral, sigma_c = 0.065 deg;
+    // at >= 0.64 deg (> 9.8 sigma), Gaussian tail is < 1e-21 -> exact 0.0, avoiding FXC X4122 constant-fold precision warnings).
+    const float inv2ScSq = 1.0 / (2.0 * 0.065 * 0.065);
+    float e1 = exp(-0.08 * 0.08 * inv2ScSq);
+    float e2 = exp(-0.16 * 0.16 * inv2ScSq);
+    float e3 = exp(-0.32 * 0.32 * inv2ScSq);
+    float c0 = max(1.0 - e1, 0.0);
+    float c1 = max(e1 - e2, 0.0);
+    float c2 = max(e2 - e3, 0.0);
+    float c3 = max(e3, 0.0);
+    float c4 = 0.0;
 
-    float g0 = 10.0 / (t0 * t0 + 0.25);
-    float g1 = 10.0 / (t1 * t1 + 0.25);
-    float g2 = 10.0 / (t2 * t2 + 0.25);
-    float g3 = 10.0 / (t3 * t3 + 0.25);
-    float g4 = 10.0 / (t4 * t4 + 0.25);
-    float sumG = g0 + g1 + g2 + g3 + g4;
+    // Lobe 2: Wide lenticular CIE 146:2002 veiling skirt (exact 2D annular integral of 2*pi*theta/(theta^2+tv^2)^1.5)
+    const float tvSq = 0.18 * 0.18;
+    float q0 = rsqrt(tvSq);
+    float q1 = rsqrt(0.08 * 0.08 + tvSq);
+    float q2 = rsqrt(0.16 * 0.16 + tvSq);
+    float q3 = rsqrt(0.32 * 0.32 + tvSq);
+    float q4 = rsqrt(0.64 * 0.64 + tvSq);
+    float q5 = rsqrt(1.28 * 1.28 + tvSq);
+    float v0 = max(q0 - q1, 0.0);
+    float v1 = max(q1 - q2, 0.0);
+    float v2 = max(q2 - q3, 0.0);
+    float v3 = max(q3 - q4, 0.0);
+    float v4 = max(q4 - q5, 0.0);
+    float invSumVeil = 1.0 / max(q0 - q5, 1e-6);
 
-    float normScale = (sumG > 1e-6) ? (2.3575 / sumG) : 0.0;
+    float veilFrac = lerp(0.12, 0.72, gm);
+    float g0 = lerp(c0, v0 * invSumVeil, veilFrac) * sumC;
+    float g1 = lerp(c1, v1 * invSumVeil, veilFrac) * sumC;
+    float g2 = lerp(c2, v2 * invSumVeil, veilFrac) * sumC;
+    float g3 = lerp(c3, v3 * invSumVeil, veilFrac) * sumC;
+    float g4 = lerp(c4, v4 * invSumVeil, veilFrac) * sumC;
+
     float psfBlend = saturate(ocularPSFCurve);
+    float w0 = lerp(wC0, g0, psfBlend);
+    float w1 = lerp(wC1, g1, psfBlend);
+    float w2 = lerp(wC2, g2, psfBlend);
+    float w3 = lerp(wC3, g3, psfBlend);
+    float w4 = lerp(wC4, g4, psfBlend);
 
-    float w0 = lerp(wC0, g0 * normScale, psfBlend);
-    float w1 = lerp(wC1, g1 * normScale, psfBlend);
-    float w2 = lerp(wC2, g2 * normScale, psfBlend);
-    float w3 = lerp(wC3, g3 * normScale, psfBlend);
-    float w4 = lerp(wC4, g4 * normScale, psfBlend);
-
-    float r3 = max(w3 + w4, 1e-6);
+    float r3w = max(w3 + w4, 1e-6);
     float s3 = max(h + u, 1e-6);
+    if (baseWidth == 0u)
+        s3 = max(s3, 1e-6);
 
     if (level == 3)
     {
-        hiWeight = (w3 / r3) * s3;
-        upWeight = (w4 / r3) * s3;
+        hiWeight = (w3 / r3w) * s3;
+        upWeight = (w4 / r3w) * s3;
     }
     else if (level == 2)
     {
         hiWeight = w2;
-        upWeight = r3 / s3;
+        upWeight = r3w / s3;
     }
     else if (level == 1)
     {
@@ -662,7 +740,8 @@ float4 WuWa_CompositeGlareAndShoulder(
             float sceneLuma = max(dot(nits, sceneLumaW), 0.0);
             float safePW = max(paperWhiteNits, 80.0);
             float surfaceMask = 1.0 / (1.0 + (sceneLuma / safePW) * 1.5);
-            float blackGuard = smoothstep(0.35, 2.5, sceneLuma + WuWa_PeakChannel(cleanWide) * (bleedStrength * 0.20));
+            // Strictly gate on sceneLuma alone so 0.000-nit QD-OLED black space stays bit-exact 0.000.
+            float blackGuard = smoothstep(0.35, 2.5, sceneLuma);
             if (blackGuard > 1e-5)
             {
                 float bleedSat = clamp(bloomSaturation * 1.15, 0.0, 2.2);
@@ -680,28 +759,53 @@ float4 WuWa_CompositeGlareAndShoulder(
             float bMin = min(bloomAdd2020.r, min(bloomAdd2020.g, bloomAdd2020.b));
             bool hasChroma = ((sPeak - sMin) > sPeak * 0.12) || ((bPeakAdd - bMin) > bPeakAdd * 0.12);
 
-            // Only run ICtCp anti-bleach fusion where chromatic glow overlaps a non-black surface/highlight
-            if (sPeak > 1.5 && bPeakAdd > 0.25 && hasChroma && bloomSaturation > 0.001)
+            // Only run ICtCp anti-bleach fusion where chromatic glow overlaps a non-black surface/highlight.
+            // Exact zero-drift early-outs: PQ(12 nits) ~= 0.3177 < 0.32 so smoothstep(0.32, 0.65, ictSum.x) == 0,
+            // and cancelGuard = smoothstep(0.025, 0.075, cSum) == 0 whenever cSum <= 0.025.
+            float3 sum2020 = scenePos + bloomAdd2020;
+            if (sPeak > 1.5 && bPeakAdd > 0.25 && hasChroma && bloomSaturation > 0.001 && WuWa_PeakChannel(sum2020) > 12.0)
             {
-                float3 ictScene = WuWa_Rec2020NitsToICtCp(scenePos);
-                float3 ictBloom = WuWa_Rec2020NitsToICtCp(bloomAdd2020);
-                float3 ictSum   = WuWa_Rec2020NitsToICtCp(scenePos + bloomAdd2020);
-
-                float cScene = length(ictScene.yz);
-                float cBloom = length(ictBloom.yz);
-                float cSum   = length(ictSum.yz);
-
-                float wBloom = saturate(ictBloom.x / max(ictScene.x + ictBloom.x, 1e-5));
-                float cIdeal = lerp(cScene, max(cScene, cBloom), wBloom);
-                float antiBleachMask = saturate(bloomSaturation)
-                                     * smoothstep(0.06, 0.18, max(cScene, cBloom))
-                                     * smoothstep(0.32, 0.65, ictSum.x);
-                if (cSum > 1e-5 && antiBleachMask > 0.001)
+                float3 ictSum = WuWa_Rec2020NitsToICtCp(sum2020);
+                float cSum    = length(ictSum.yz);
+                if (ictSum.x > 0.32 && cSum > 0.025)
                 {
-                    float cTarget = lerp(cSum, max(cSum, cIdeal), antiBleachMask);
-                    ictSum.yz *= (cTarget / cSum);
-                    float3 cand2020 = WuWa_ICtCpToRec2020Nits(ictSum);
-                    effectiveAdd2020 = max(cand2020 - scenePos, float3(0.0, 0.0, 0.0));
+                    float3 ictScene = WuWa_Rec2020NitsToICtCp(scenePos);
+                    float3 ictBloom = WuWa_Rec2020NitsToICtCp(bloomAdd2020);
+
+                    float cScene = length(ictScene.yz);
+                    float cBloom = length(ictBloom.yz);
+
+                    float wBloom = saturate(ictBloom.x / max(ictScene.x + ictBloom.x, 1e-5));
+                    float cIdeal = lerp(cScene, max(cScene, cBloom), wBloom);
+                    // Guard complementary-color cancellation (e.g. magenta wall + green neon bloom):
+                    // additive opposing hues physically desaturate toward neutral; attenuating anti-bleach
+                    // when hues oppose or cSum collapses near 0 prevents unbounded cTarget/cSum spikes.
+                    float cosAlign = (cScene > 1e-4 && cBloom > 1e-4)
+                        ? (dot(ictScene.yz, ictBloom.yz) / (cScene * cBloom))
+                        : 1.0;
+                    float opposeGuard = lerp(1.0, smoothstep(-0.50, 0.20, cosAlign),
+                                             smoothstep(0.015, 0.050, min(cScene, cBloom)));
+                    float cancelGuard = smoothstep(0.025, 0.075, cSum);
+                    float antiBleachMask = saturate(bloomSaturation)
+                                         * smoothstep(0.06, 0.18, max(cScene, cBloom))
+                                         * smoothstep(0.32, 0.65, ictSum.x)
+                                         * opposeGuard
+                                         * cancelGuard;
+                    if (cSum > 1e-4 && antiBleachMask > 0.001)
+                    {
+                        float cTarget = lerp(cSum, max(cSum, cIdeal), antiBleachMask);
+                        float chromaScale = min(cTarget / max(cSum, 1e-4), 1.85);
+                        ictSum.yz *= chromaScale;
+                        float3 cand2020 = WuWa_ICtCpToRec2020Nits(ictSum);
+                        effectiveAdd2020 = max(cand2020 - scenePos, float3(0.0, 0.0, 0.0));
+                        // Energy-conserving clamp: max(cand - scene, 0) drops negative chroma compensation
+                        // components; cap total added luminance to physical bloomAdd2020 luminance so
+                        // chromatic bloom over neutral highlights cannot inflate brightness 3x-4x.
+                        float physBloomLuma = dot(bloomAdd2020, kWuWaLumaRec2020);
+                        float candAddLuma   = dot(effectiveAdd2020, kWuWaLumaRec2020);
+                        if (candAddLuma > physBloomLuma && candAddLuma > 1e-5)
+                            effectiveAdd2020 *= (physBloomLuma / candAddLuma);
+                    }
                 }
             }
 
